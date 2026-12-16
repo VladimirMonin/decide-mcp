@@ -11,13 +11,16 @@ import {
 
 const DEFAULT_POLZA_BASE_URL = "https://polza.ai/api/v1";
 const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 
 const rawConfigSchema = z.object({
   DECIDE_PROVIDER: z.enum(PROVIDER_NAMES).default("polza"),
   POLZA_API_KEY: z.string().trim().min(1).optional(),
   OPENROUTER_API_KEY: z.string().trim().min(1).optional(),
+  GEMINI_API_KEY: z.string().trim().min(1).optional(),
   POLZA_BASE_URL: z.string().url().default(DEFAULT_POLZA_BASE_URL),
   OPENROUTER_BASE_URL: z.string().url().default(DEFAULT_OPENROUTER_BASE_URL),
+  GEMINI_BASE_URL: z.string().url().default(DEFAULT_GEMINI_BASE_URL),
   DECIDE_DEFAULT_MODEL: z.enum(MODEL_ALIASES).default("jev"),
   DECIDE_DB_PATH: z.string().trim().min(1).default(".decide-mcp/runs.sqlite"),
   DECIDE_ALLOWED_ROOT: z.string().trim().min(1).default("."),
@@ -78,28 +81,49 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
 
   const data = parsed.data;
   const providerName = data.DECIDE_PROVIDER;
-  const apiKey =
-    providerName === "polza" ? data.POLZA_API_KEY : data.OPENROUTER_API_KEY;
+
+  let apiKey: string | undefined;
+  let keyName: "POLZA_API_KEY" | "OPENROUTER_API_KEY" | "GEMINI_API_KEY";
+  let baseUrl: string;
+  let decisionsUrl: string;
+  let catalogUrl: string;
+
+  switch (providerName) {
+    case "polza":
+      apiKey = data.POLZA_API_KEY;
+      keyName = "POLZA_API_KEY";
+      baseUrl = data.POLZA_BASE_URL;
+      decisionsUrl = joinUrl(baseUrl, "systemone");
+      catalogUrl = joinUrl(baseUrl, "models/catalog");
+      break;
+    case "openrouter":
+      apiKey = data.OPENROUTER_API_KEY;
+      keyName = "OPENROUTER_API_KEY";
+      baseUrl = data.OPENROUTER_BASE_URL;
+      decisionsUrl = joinUrl(baseUrl, "systemone");
+      catalogUrl = joinUrl(baseUrl, "models?output_modalities=decisions");
+      break;
+    case "google":
+      apiKey = data.GEMINI_API_KEY;
+      keyName = "GEMINI_API_KEY";
+      baseUrl = data.GEMINI_BASE_URL;
+      decisionsUrl = joinUrl(baseUrl, "v1beta/decisions");
+      catalogUrl = joinUrl(baseUrl, "v1beta/models");
+      break;
+  }
+
   if (!apiKey) {
-    const keyName = providerName === "polza" ? "POLZA_API_KEY" : "OPENROUTER_API_KEY";
     throw new ConfigError(
       `Для DECIDE_PROVIDER=${providerName} не задан ${keyName}. Добавьте ключ в .env.`,
     );
   }
-
-  const baseUrl =
-    providerName === "polza" ? data.POLZA_BASE_URL : data.OPENROUTER_BASE_URL;
-  const catalogUrl =
-    providerName === "polza"
-      ? joinUrl(baseUrl, "models/catalog")
-      : joinUrl(baseUrl, "models?output_modalities=decisions");
 
   return {
     provider: {
       name: providerName,
       apiKey,
       baseUrl,
-      decisionsUrl: joinUrl(baseUrl, "systemone"),
+      decisionsUrl,
       catalogUrl,
     },
     defaultModel: data.DECIDE_DEFAULT_MODEL,

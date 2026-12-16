@@ -78,3 +78,59 @@ test("сводка конфигурации не содержит ключ", () 
   assert.equal(summary.includes("apiKey"), false);
   assert.match(summary, /"provider":"polza"/);
 });
+
+test("google: базовые URL по умолчанию и decisions/catalog пути", () => {
+  const config = parseConfig({
+    DECIDE_PROVIDER: "google",
+    GEMINI_API_KEY: "gem_test_key",
+  });
+
+  assert.equal(config.provider.name, "google");
+  assert.equal(config.provider.baseUrl, "https://generativelanguage.googleapis.com");
+  assert.equal(
+    config.provider.decisionsUrl,
+    "https://generativelanguage.googleapis.com/v1beta/decisions",
+  );
+  assert.equal(
+    config.provider.catalogUrl,
+    "https://generativelanguage.googleapis.com/v1beta/models",
+  );
+  assert.equal(config.provider.apiKey, "gem_test_key");
+});
+
+test("google: требует GEMINI_API_KEY и обрезает пробелы/уважает base URL", () => {
+  assert.throws(
+    () => parseConfig({ DECIDE_PROVIDER: "google" }),
+    (error: unknown) =>
+      error instanceof ConfigError && error.message.includes("GEMINI_API_KEY"),
+  );
+  const custom = parseConfig({
+    DECIDE_PROVIDER: "google",
+    GEMINI_API_KEY: "  gem_custom  ",
+    GEMINI_BASE_URL: "https://example.test/api",
+  });
+  assert.equal(custom.provider.apiKey, "gem_custom");
+  assert.equal(custom.provider.baseUrl, "https://example.test/api");
+  assert.equal(custom.provider.decisionsUrl, "https://example.test/api/v1beta/decisions");
+  assert.equal(custom.provider.catalogUrl, "https://example.test/api/v1beta/models");
+});
+
+test("google: DECIDE_DEFAULT_MODEL принимает gemini2", () => {
+  const config = parseConfig({
+    DECIDE_PROVIDER: "google",
+    GEMINI_API_KEY: "gem_test_key",
+    DECIDE_DEFAULT_MODEL: "gemini2",
+  });
+  assert.equal(config.defaultModel, "gemini2");
+});
+
+test("google: сводка конфигурации не содержит GEMINI_API_KEY", () => {
+  const config = parseConfig({
+    DECIDE_PROVIDER: "google",
+    GEMINI_API_KEY: "gem_super_secret",
+  });
+  const summary = JSON.stringify(describeConfig(config));
+  assert.equal(summary.includes("gem_super_secret"), false);
+  assert.equal(summary.includes("apiKey"), false);
+  assert.match(summary, /"provider":"google"/);
+});

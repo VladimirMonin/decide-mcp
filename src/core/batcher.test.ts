@@ -17,6 +17,7 @@ import {
   type BatcherItem,
 } from "./batcher.js";
 import { getModel } from "./registry.js";
+import { joinTextParts, type ContentPart } from "./media.js";
 
 const ONE_BOOL: Record<string, QuestionDef> = {
   is_code: { type: "bool", instructions: "Это код?" },
@@ -289,7 +290,7 @@ test("делит батч пополам при safety и изолирует п�
     ],
   });
   const provider = new StubProvider(async (request) => {
-    if (request.state.includes("ТОКСИЧНЫЙ")) {
+    if (joinTextParts(request.state).includes("ТОКСИЧНЫЙ")) {
       throw new ProviderError("safety_blocked", "content_blocked", {
         status: 400,
         retryable: false,
@@ -359,6 +360,224 @@ test("держит потолок параллельности", async () => {
 
   assert.equal(result.answers.length, 4);
   assert.equal(provider.maxActive, 2);
+});
+
+const AUDIO_PART: ContentPart = {
+  type: "audio",
+  path: "sound.wav",
+  mimeType: "audio/wav",
+  bytes: 1_000,
+  durationSec: 10,
+  contentHash: "audio-hash",
+};
+const VIDEO_PART: ContentPart = {
+  type: "video",
+  path: "clip.mp4",
+  mimeType: "video/mp4",
+  bytes: 2_000,
+  resolution: "low",
+  fps: 1,
+  layers: ["frames"],
+  durationSec: 2,
+  contentHash: "video-hash",
+};
+const PDF_PART: ContentPart = {
+  type: "pdf",
+  path: "doc.pdf",
+  mimeType: "application/pdf",
+  bytes: 3_000,
+  resolution: "low",
+  pageCount: 2,
+  contentHash: "pdf-hash",
+};
+
+function imagePart(
+  filePath: string,
+  resolution: "low" | "ultra_high" = "low",
+): ContentPart {
+  return {
+    type: "image",
+    path: filePath,
+    mimeType: "image/png",
+    bytes: 68,
+    resolution,
+    contentHash: `hash-${filePath}`,
+  };
+}
+
+test("медиа-элементы в per_item: каждый идёт отдельным батчем и не смешивается", () => {
+  const plan = planBatches({
+    modelAlias: "gemini2",
+    limits: limits(),
+    rubric: { questions: ONE_BOOL },
+    items: [
+      { id: "text", content: "обычный текст" },
+      { id: "sound.wav", content: "[media audio/wav]", media: [AUDIO_PART] },
+      { id: "clip.mp4", content: "[media video/mp4]", media: [VIDEO_PART] },
+      { id: "doc.pdf", content: "[media application/pdf]", media: [PDF_PART] },
+      { id: "frame.png", content: "[media image/png]", media: [imagePart("frame.png")] },
+    ],
+  });
+
+  // 1 текстовый батч + по одному батчу на каждый медиа-элемент.
+  assert.equal(plan.batches.length, 5);
+  const mediaBatches = plan.batches.filter((batch) => batch.media !== undefined);
+  assert.equal(mediaBatches.length, 4);
+  for (const batch of mediaBatches) {
+    assert.equal(batch.items.length, 1);
+    assert.equal(batch.media?.length, 1);
+  }
+  for (const batch of plan.batches) {
+    const mediaItems = batch.items.filter(
+      (item) => (item.media?.length ?? 0) > 0,
+    );
+    if (mediaItems.length > 0) {
+      assert.equal(batch.items.length, 1);
+    }
+  }
+  assert.equal(plan.skipped.length, 0);
+});
+
+test("медиа-токены входят в estimatedTokens и perQuestionTokens один раз", () => {
+  const withoutMedia = planBatches({
+    modelAlias: "gemini2",
+    limits: limits(),
+    rubric: { questions: ONE_BOOL },
+    items: [{ id: "frame.png", content: "[media image/png]" }],
+  });
+  const withMedia = planBatches({
+    modelAlias: "gemini2",
+    limits: limits(),
+    rubric: { questions: ONE_BOOL },
+    items: [
+      { id: "frame.png", content: "[media image/png]", media: [imagePart("frame.png")] },
+    ],
+  });
+
+  // image low = 256 токенов (tokenizer.ts).
+  assert.equal(
+    withMedia.estimatedTokens,
+    withoutMedia.estimatedTokens + 256,
+  );
+  assert.equal(withMedia.batches[0]?.media?.length, 1);
+  assert.equal(withoutMedia.batches[0]?.media, undefined);
+});
+
+test("медиа-элемент, не влезающий в окно, помечается skipped_too_large", () => {
+  const plan = planBatches({
+    modelAlias: "gemini2",
+    limits: limits({ contextWindow: 1_200, perQuestionWindow: 1_200 }),
+    rubric: { questions: ONE_BOOL },
+    items: [
+      {
+        id: "huge.png",
+        content: "[media image/png]",
+        media: [imagePart("huge.png", "ultra_high")],
+      },
+      {
+        id: "small.png",
+        content: "[media image/png]",
+        media: [imagePart("small.png", "low")],
+      },
+    ],
+  });
+
+  // ultra_high = 4 × 529 = 2116 токенов > safe 960; low = 256 влезает.
+  assert.equal(plan.batches.length, 1);
+  assert.equal(plan.batches[0]?.items[0]?.id, "small.png");
+  assert.equal(plan.skipped.length, 1);
+  assert.equal(plan.skipped[0]?.itemId, "huge.png");
+  assert.equal(plan.skipped[0]?.reason, "skipped_too_large");
+  assert.ok((plan.skipped[0]?.estimatedTokens ?? 0) > 960);
+});
+
+test("дробление по вопросам не разрезает медиа: 5 вопросов при лимите 2 — 3 батча", () => {
+  const plan = planBatches({
+    modelAlias: "gemini2",
+    limits: limits({ maxQuestionsPerRequest: 2 }),
+    rubric: {
+      questions: {
+        q1: { type: "bool", instructions: "Первый?" },
+        q2: { type: "bool", instructions: "Второй?" },
+        q3: { type: "bool", instructions: "Третий?" },
+        q4: { type: "bool", instructions: "Четвёртый?" },
+        q5: { type: "bool", instructions: "Пятый?" },
+      },
+    },
+    items: [
+      { id: "sound.wav", content: "[media audio/wav]", media: [AUDIO_PART] },
+    ],
+  });
+
+  assert.deepEqual(
+    plan.batches.map((batch) => Object.keys(batch.questions).length),
+    [2, 2, 1],
+  );
+  assert.equal(plan.questionsPerItem, 5);
+  for (const batch of plan.batches) {
+    assert.equal(batch.items.length, 1);
+    assert.equal(batch.media?.length, 1);
+    assert.equal(batch.media?.[0], AUDIO_PART);
+  }
+});
+
+test("whole-батч с несколькими изображениями: один батч и state [text, image, image]", async () => {
+  const first = imagePart("frames/a.png");
+  const second = imagePart("frames/b.png");
+  const plan = planBatches({
+    modelAlias: "gemini2",
+    limits: limits(),
+    rubric: { questions: ONE_BOOL },
+    items: [
+      {
+        id: "whole",
+        content: "--- frames/a.png (seq 0) ---\n[media]\n\n--- frames/b.png (seq 1) ---\n[media]",
+        media: [first, second],
+      },
+    ],
+  });
+
+  assert.equal(plan.batches.length, 1);
+  assert.deepEqual(plan.batches[0]?.media, [first, second]);
+  const provider = new StubProvider(async (request) => okResponse(request));
+  const result = await runPlan(plan, provider);
+  assert.equal(result.answers.length, 1);
+  assert.equal(provider.calls.length, 1);
+  const state = provider.calls[0]?.state ?? [];
+  assert.equal(state.length, 3);
+  assert.equal(state[0]?.type, "text");
+  assert.equal(state[1], first);
+  assert.equal(state[2], second);
+  assert.match(joinTextParts(state), /--- frames\/a\.png \(seq 0\) ---/);
+});
+
+test("медиа-батчи исполняются с общим потолком параллельности", async () => {
+  const plan = planBatches({
+    modelAlias: "gemini2",
+    limits: limits(),
+    rubric: { questions: ONE_BOOL },
+    items: [0, 1, 2, 3].map((index) => ({
+      id: `frame_${index}.png`,
+      content: `[media image/png ${index}]`,
+      media: [imagePart(`frame_${index}.png`)],
+    })),
+  });
+  assert.equal(plan.batches.length, 4);
+  const provider = new StubProvider(async (request) => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return okResponse(request);
+  });
+
+  const result = await runPlan(plan, provider, { concurrency: 2 });
+
+  assert.equal(result.answers.length, 4);
+  assert.equal(result.batchesTotal, 4);
+  assert.equal(provider.maxActive, 2);
+  for (const call of provider.calls) {
+    assert.equal(call.state.length, 2);
+    assert.equal(call.state[0]?.type, "text");
+    assert.equal(call.state[1]?.type, "image");
+  }
 });
 
 test("лимиты jev учитывают двойной потолок одного вопроса", () => {

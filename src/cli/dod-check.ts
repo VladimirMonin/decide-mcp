@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { loadConfig, projectRoot, type AppConfig } from "../core/config.js";
 import { DecisionEngine, type RunDecisionOutput } from "../core/engine.js";
+import { joinTextParts } from "../core/media.js";
 import { SystemOneProvider } from "../core/providers/systemone.js";
 import {
   readSource,
@@ -118,7 +119,7 @@ class SafetyStubProvider implements DecisionProvider {
 
   async decide(request: ProviderBatchRequest): Promise<ProviderBatchResponse> {
     this.calls += 1;
-    if (request.state.includes("ТОКСИЧНЫЙ")) {
+    if (joinTextParts(request.state).includes("ТОКСИЧНЫЙ")) {
       throw new ProviderError("safety_blocked", "content_blocked", {
         status: 400,
         retryable: false,

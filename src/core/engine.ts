@@ -17,6 +17,7 @@ import {
   type BatcherItem,
 } from "./batcher.js";
 import { projectRoot, type AppConfig } from "./config.js";
+import { isMediaPart, type ContentPart } from "./media.js";
 import { getModel, listModels as listRegistryModels, type ResolvedModel } from "./registry.js";
 import {
   sourceSchema,
@@ -59,7 +60,8 @@ export type EngineErrorCode =
   | "invalid_source"
   | "invalid_request"
   | "provider_required"
-  | "provider_mismatch";
+  | "provider_mismatch"
+  | "unsupported_media_for_provider";
 
 export class EngineError extends Error {
   override readonly name = "EngineError";
@@ -166,7 +168,7 @@ export interface ModelPassportView {
   context_window: number;
   max_questions_per_request: number;
   max_score_levels: number;
-  supports_media: false;
+  supports_media: boolean;
   recommended_for: string;
 }
 
@@ -307,11 +309,20 @@ function toSummary(aggregate: AggregateResult): Record<string, SummaryEntry> {
   return summary;
 }
 
+function mediaOf(item: SourceItem): ContentPart[] {
+  return item.parts.filter(isMediaPart);
+}
+
 function mergeWholeItems(items: SourceItem[]): BatcherItem {
   const content = items
     .map((item) => `--- ${item.id} (seq ${item.seqIndex}) ---\n${item.content}`)
     .join("\n\n");
-  return { id: "whole", content };
+  const media = items.flatMap((item) => mediaOf(item));
+  return {
+    id: "whole",
+    content,
+    ...(media.length > 0 ? { media } : {}),
+  };
 }
 
 async function forEachWithConcurrency<T>(
@@ -390,6 +401,14 @@ export class DecisionEngine {
     }
 
     const source = parseSource(input.source);
+    // Неподдерживаемое медиа отсекается до чтения файлов, сети и dry_run:
+    // понятная ошибка контракта без вызова API (contracts.md §4).
+    if (source.type === "media" && !model.supportsMedia) {
+      throw new EngineError(
+        "unsupported_media_for_provider",
+        `Модель ${modelAlias} (${model.modelId}) у провайдера ${this.config.provider.name} не поддерживает медиа-источник (supportsMedia=false)`,
+      );
+    }
     const validation = validateRubric(loadRubric(input.rubric), { model: modelAlias });
     if (!validation.ok || validation.rubric === null) {
       throw new EngineError(
@@ -413,7 +432,14 @@ export class DecisionEngine {
         ? []
         : scope === "whole"
           ? [mergeWholeItems(sourceItems)]
-          : sourceItems.map((item) => ({ id: item.id, content: item.content }));
+          : sourceItems.map((item) => {
+              const media = mediaOf(item);
+              return {
+                id: item.id,
+                content: item.content,
+                ...(media.length > 0 ? { media } : {}),
+              };
+            });
 
     const plan = planBatches({
       modelAlias,
@@ -479,27 +505,45 @@ export class DecisionEngine {
     let storeItems: StoreItemInput[] = [];
     const wholeItem = batcherItems[0];
     if (scope === "whole" && wholeItem !== undefined) {
+      const wholeMedia = wholeItem.media ?? [];
+      const wholeMeta: Record<string, unknown> = {
+        source_items: sourceItems.map((item) => item.id),
+      };
+      if (wholeMedia.length > 0) wholeMeta.parts = wholeMedia;
       storeItems = [
         {
           itemId: wholeItem.id,
           seqIndex: 0,
-          sourceRef: null,
-          meta: { source_items: sourceItems.map((item) => item.id) },
+          sourceRef:
+            wholeMedia.length > 0 ? (sourceItems[0]?.sourceRef ?? null) : null,
+          meta: wholeMeta,
           preview: previewOf(wholeItem.content),
-          contentHash: hashContent(wholeItem.content),
+          // Для медиа сводный хэш — sha256 упорядоченных хэшей частей,
+          // для текста — прежний хэш склеенного содержимого.
+          contentHash:
+            wholeMedia.length > 0
+              ? createHash("sha256")
+                  .update(sourceItems.map((item) => item.contentHash).join(":"), "utf8")
+                  .digest("hex")
+              : hashContent(wholeItem.content),
           status: "pending",
         },
       ];
     } else if (scope === "per_item") {
-      storeItems = sourceItems.map((item) => ({
-        itemId: item.id,
-        seqIndex: item.seqIndex,
-        sourceRef: item.sourceRef,
-        meta: item.meta,
-        preview: previewOf(item.content),
-        contentHash: hashContent(item.content),
-        status: "pending",
-      }));
+      storeItems = sourceItems.map((item) => {
+        const media = mediaOf(item);
+        return {
+          itemId: item.id,
+          seqIndex: item.seqIndex,
+          sourceRef: item.sourceRef,
+          // Метаданные медиа-частей (пути/MIME/размер/настройки/хэш) нужны
+          // для inspect; base64 и байты в SQLite не попадают.
+          meta: media.length > 0 ? { ...item.meta, parts: item.parts } : item.meta,
+          preview: previewOf(item.content),
+          contentHash: item.contentHash,
+          status: "pending" as const,
+        };
+      });
     }
 
     const parentRunId = source.type === "from_run" ? source.run_id : null;

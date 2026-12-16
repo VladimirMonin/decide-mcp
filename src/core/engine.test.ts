@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import {
   existsSync,
@@ -27,6 +28,7 @@ import type {
   ProviderBatchResponse,
 } from "./providers/types.js";
 import { SourceError } from "./sources.js";
+import { joinTextParts } from "./media.js";
 import { RunStore } from "./store.js";
 import type { QuestionDef } from "./schema.js";
 
@@ -49,6 +51,42 @@ function makeConfig(root: string): AppConfig {
     maxConcurrency: 2,
     timeoutMs: 5_000,
   };
+}
+
+function makeGoogleConfig(root: string): AppConfig {
+  const base = makeConfig(root);
+  return {
+    ...base,
+    provider: {
+      ...base.provider,
+      name: "google",
+      decisionsUrl: "https://example.test/v1beta/decisions",
+      catalogUrl: "https://example.test/v1beta/models",
+    },
+    defaultModel: "gemini2",
+  };
+}
+
+const PNG_BYTES = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  Buffer.from("0000000d49484452", "hex"),
+  Buffer.alloc(16, 0),
+]);
+const WAV_BYTES = Buffer.concat([
+  Buffer.from("RIFF", "latin1"),
+  Buffer.from([0x24, 0x00, 0x00, 0x00]),
+  Buffer.from("WAVEfmt ", "latin1"),
+  Buffer.alloc(24, 0),
+]);
+
+function sha256(buffer: Buffer): string {
+  return createHash("sha256").update(buffer).digest("hex");
+}
+
+function writeMediaFile(root: string, relativePath: string, bytes: Buffer): void {
+  const absolute = path.join(root, relativePath);
+  mkdirSync(path.dirname(absolute), { recursive: true });
+  writeFileSync(absolute, bytes);
 }
 
 const RUBRIC = {
@@ -104,14 +142,17 @@ function okayResponse(
 }
 
 class StubProvider implements DecisionProvider {
-  readonly name = "polza";
+  readonly name: string;
   readonly calls: ProviderBatchRequest[] = [];
 
   constructor(
     private readonly handler: (
       request: ProviderBatchRequest,
     ) => Promise<ProviderBatchResponse> | ProviderBatchResponse,
-  ) {}
+    name = "polza",
+  ) {
+    this.name = name;
+  }
 
   async decide(request: ProviderBatchRequest): Promise<ProviderBatchResponse> {
     this.calls.push(request);
@@ -253,7 +294,7 @@ test("safety-блокировка даёт partial: элемент изолир�
   try {
     const config = makeConfig(root);
     const provider = new StubProvider((request) => {
-      if (request.state.includes("токсичный")) {
+      if (joinTextParts(request.state).includes("токсичный")) {
         throw new ProviderError("safety_blocked", "content_blocked", {
           status: 400,
           retryable: false,
@@ -372,8 +413,8 @@ test("scope=whole склеивает источник в один элемент
       assert.equal(result.stats.items_total, 1);
       assert.equal(result.stats.items_processed, 1);
       assert.equal(provider.calls.length, 1);
-      assert.match(provider.calls[0]?.state ?? "", /--- a \(seq 0\) ---/);
-      assert.match(provider.calls[0]?.state ?? "", /--- b \(seq 1\) ---/);
+      assert.match(joinTextParts(provider.calls[0]?.state ?? []), /--- a \(seq 0\) ---/);
+      assert.match(joinTextParts(provider.calls[0]?.state ?? []), /--- b \(seq 1\) ---/);
     } finally {
       engine.close();
     }
@@ -479,7 +520,7 @@ test("from_run второго этапа берёт цели из прошлог
       assert.equal(secondRun.stats.items_total, 1);
       assert.equal(secondRun.stats.items_processed, 1);
       assert.equal(secondRun.top_items[0]?.item_id, "item_bad");
-      const secondState = provider.calls[1]?.state ?? "";
+      const secondState = joinTextParts(provider.calls[1]?.state ?? []);
       assert.match(secondState, /--- item_a \(seq 0\) ---/);
       assert.match(secondState, /--- item_bad \(seq 1\) \[target\] ---/);
       assert.match(secondState, /--- item_c \(seq 2\) ---/);
@@ -561,7 +602,7 @@ test("queryRun и listModels работают поверх сохранённо�
       const models = engine.listModels();
       assert.equal(models.active_provider, "polza");
       assert.equal(models.default_model, "ms");
-      assert.equal(models.models.length, 4);
+      assert.equal(models.models.length, 5);
       assert.equal(
         models.models.find((model) => model.alias === "gemini")?.max_score_levels,
         255,
@@ -787,5 +828,302 @@ test("пресет рубрики не читается через ссылку 
       // ссылки уже нет
     }
     rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("dry_run media: считает медиа-токены без сети и без создания БД", async () => {
+  const root = makeRoot();
+  try {
+    writeMediaFile(root, "frame.png", PNG_BYTES);
+    const config = makeGoogleConfig(root);
+    const provider = new StubProvider(() => {
+      throw new Error("dry_run не должен ходить в сеть");
+    }, "google");
+    const engine = makeEngine(config, provider);
+    try {
+      const result = await engine.runDecision({
+        source: { type: "media", path: "frame.png", resolution: "low" },
+        rubric: RUBRIC,
+        dry_run: true,
+      });
+
+      assert.equal(result.status, "dry_run");
+      assert.equal(result.run_id, null);
+      assert.equal(result.stats.items_total, 1);
+      assert.equal(result.stats.batches_total, 1);
+      assert.equal(result.plan?.batches, 1);
+      // 256 токенов image low + state/questions + overhead 280.
+      assert.ok((result.plan?.estimated_tokens ?? 0) > 500);
+      assert.equal(provider.calls.length, 0);
+      assert.equal(existsSync(config.dbPath), false);
+    } finally {
+      engine.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("живой прогон media per_item: meta.parts без base64, content_hash и state провайдера", async () => {
+  const root = makeRoot();
+  try {
+    writeMediaFile(root, "image.png", PNG_BYTES);
+    writeMediaFile(root, "sound.wav", WAV_BYTES);
+    const config = makeGoogleConfig(root);
+    const provider = new StubProvider(
+      (request) => okayResponse(request),
+      "google",
+    );
+    const engine = makeEngine(config, provider);
+    let runId: string | null = null;
+    try {
+      const result = await engine.runDecision({
+        source: { type: "media", paths: ["image.png", "sound.wav"] },
+        rubric: RUBRIC,
+      });
+      runId = result.run_id;
+
+      assert.equal(result.status, "completed");
+      assert.equal(result.stats.items_total, 2);
+      assert.equal(result.stats.items_processed, 2);
+      assert.equal(result.stats.batches_total, 2);
+      assert.equal(provider.calls.length, 2);
+
+      const paths: string[] = [];
+      for (const call of provider.calls) {
+        assert.equal(call.state[0]?.type, "text");
+        assert.equal(call.state.length, 2);
+        const mediaPart = call.state[1];
+        assert.ok(mediaPart !== undefined);
+        assert.notEqual(mediaPart.type, "text");
+        if (mediaPart.type !== "text") paths.push(mediaPart.path);
+      }
+      paths.sort();
+      assert.deepEqual(paths, ["image.png", "sound.wav"]);
+    } finally {
+      engine.close();
+    }
+
+    const store = new RunStore(config.dbPath);
+    try {
+      const items = store.listItems(runId ?? "");
+      assert.deepEqual(
+        items.map((item) => item.itemId).sort(),
+        ["image.png", "sound.wav"],
+      );
+      for (const item of items) {
+        assert.match(item.contentHash, /^[0-9a-f]{64}$/);
+        assert.ok((item.preview ?? "").startsWith("[media "));
+        const meta = JSON.parse(item.metaJson ?? "{}") as {
+          parts?: Array<Record<string, unknown>>;
+        };
+        assert.ok(Array.isArray(meta.parts));
+        assert.equal(meta.parts?.length, 1);
+        const part = meta.parts?.[0];
+        assert.ok(part);
+        assert.equal(part["path"], item.itemId);
+        assert.equal(typeof part["mimeType"], "string");
+        assert.equal(typeof part["bytes"], "number");
+        assert.equal(part["contentHash"], item.contentHash);
+        const serialized = item.metaJson ?? "";
+        assert.equal(serialized.includes("base64"), false);
+      }
+      assert.equal(
+        items.some((item) =>
+          (item.metaJson ?? "").includes(PNG_BYTES.toString("base64")),
+        ),
+        false,
+      );
+      assert.equal(
+        items.some((item) =>
+          (item.metaJson ?? "").includes(WAV_BYTES.toString("base64")),
+        ),
+        false,
+      );
+      const byId = new Map(items.map((item) => [item.itemId, item]));
+      assert.equal(byId.get("image.png")?.contentHash, sha256(PNG_BYTES));
+      assert.equal(byId.get("sound.wav")?.contentHash, sha256(WAV_BYTES));
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("scope whole media: 2 кадра PNG — 1 элемент, 1 батч и 2 image parts в state", async () => {
+  const root = makeRoot();
+  try {
+    writeMediaFile(root, "frames/a.png", PNG_BYTES);
+    writeMediaFile(root, "frames/b.png", PNG_BYTES);
+    const config = makeGoogleConfig(root);
+    const provider = new StubProvider(
+      (request) => okayResponse(request),
+      "google",
+    );
+    const engine = makeEngine(config, provider);
+    let runId: string | null = null;
+    try {
+      const result = await engine.runDecision({
+        source: {
+          type: "media",
+          paths: ["frames/a.png", "frames/b.png"],
+          resolution: "low",
+        },
+        rubric: RUBRIC,
+        scope: "whole",
+      });
+      runId = result.run_id;
+
+      assert.equal(result.status, "completed");
+      assert.equal(result.stats.items_total, 1);
+      assert.equal(result.stats.items_processed, 1);
+      assert.equal(result.stats.batches_total, 1);
+      assert.equal(provider.calls.length, 1);
+      const state = provider.calls[0]?.state ?? [];
+      assert.equal(state.length, 3);
+      assert.equal(state[0]?.type, "text");
+      const mediaParts = state.slice(1);
+      assert.deepEqual(
+        mediaParts.map((part) => (part.type === "text" ? "" : part.path)),
+        ["frames/a.png", "frames/b.png"],
+      );
+      assert.match(
+        joinTextParts(state),
+        /--- frames\/a\.png \(seq 0\) ---/,
+      );
+    } finally {
+      engine.close();
+    }
+
+    const store = new RunStore(config.dbPath);
+    try {
+      const items = store.listItems(runId ?? "");
+      assert.equal(items.length, 1);
+      const item = items[0];
+      assert.ok(item);
+      assert.equal(item.itemId, "whole");
+      assert.equal(item.sourceRef, "frames/a.png");
+      assert.match(item.contentHash, /^[0-9a-f]{64}$/);
+      assert.ok((item.preview ?? "").includes("[media image/png"));
+      const meta = JSON.parse(item.metaJson ?? "{}") as {
+        source_items?: string[];
+        parts?: Array<{ type: string; path: string }>;
+      };
+      assert.deepEqual(meta.source_items, ["frames/a.png", "frames/b.png"]);
+      assert.equal(meta.parts?.length, 2);
+      assert.deepEqual(
+        meta.parts?.map((part) => part.path),
+        ["frames/a.png", "frames/b.png"],
+      );
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("медиа на модели без supportsMedia: отказ до чтения, сети и dry_run", async () => {
+  const root = makeRoot();
+  try {
+    const config = makeConfig(root);
+    const provider = new StubProvider(() => {
+      throw new Error("провайдер не должен вызываться");
+    });
+    const engine = makeEngine(config, provider);
+    try {
+      for (const model of ["ms", "gemini2"] as const) {
+        await assert.rejects(
+          engine.runDecision({
+            model,
+            // Файла нет: ошибка обязана случиться до чтения источника.
+            source: { type: "media", path: "missing.png" },
+            rubric: RUBRIC,
+          }),
+          (error: unknown) =>
+            error instanceof EngineError &&
+            error.code === "unsupported_media_for_provider" &&
+            error.message.includes(model) &&
+            error.message.includes("polza"),
+        );
+        await assert.rejects(
+          engine.runDecision({
+            model,
+            source: { type: "media", path: "missing.png" },
+            rubric: RUBRIC,
+            dry_run: true,
+          }),
+          (error: unknown) =>
+            error instanceof EngineError &&
+            error.code === "unsupported_media_for_provider",
+        );
+      }
+      assert.equal(provider.calls.length, 0);
+      assert.equal(existsSync(config.dbPath), false);
+    } finally {
+      engine.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("queryRun inspect для медиа: parts с путями без base64, content null", async () => {
+  const root = makeRoot();
+  try {
+    writeMediaFile(root, "frame.png", PNG_BYTES);
+    const config = makeGoogleConfig(root);
+    const provider = new StubProvider(
+      (request) => okayResponse(request),
+      "google",
+    );
+    const engine = makeEngine(config, provider);
+    try {
+      const run = await engine.runDecision({
+        source: { type: "media", path: "frame.png", resolution: "low" },
+        rubric: RUBRIC,
+      });
+      assert.ok(run.run_id);
+
+      const inspected = await engine.queryRun({
+        action: "inspect",
+        run_id: run.run_id,
+        item_ids: ["frame.png"],
+      });
+      assert.equal(inspected.action, "inspect");
+      if (inspected.action !== "inspect") return;
+      const result = inspected.result;
+
+      assert.equal(result.contentTruncated, false);
+      assert.deepEqual(result.missing, []);
+      assert.equal(result.items.length, 1);
+      const item = result.items[0];
+      assert.ok(item);
+      assert.equal(item.itemId, "frame.png");
+      assert.equal(item.target, true);
+      assert.equal(item.content, null);
+      assert.ok((item.preview ?? "").startsWith("[media image/png"));
+      assert.ok(Array.isArray(item.parts));
+      assert.equal(item.parts?.length, 1);
+      const part = item.parts?.[0];
+      assert.ok(part);
+      assert.equal(part.type, "image");
+      if (part.type !== "image") return;
+      assert.equal(part.path, "frame.png");
+      assert.equal(part.mimeType, "image/png");
+      assert.equal(part.bytes, PNG_BYTES.length);
+      assert.equal(part.contentHash, sha256(PNG_BYTES));
+      assert.equal(part.resolution, "low");
+
+      const serialized = JSON.stringify(result);
+      assert.equal(serialized.includes("base64"), false);
+      assert.equal(serialized.includes(PNG_BYTES.toString("base64")), false);
+      assert.equal(serialized.includes(PNG_BYTES.toString("latin1")), false);
+    } finally {
+      engine.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

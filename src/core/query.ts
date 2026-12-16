@@ -6,6 +6,7 @@
  * Режимы: `filter`, `aggregate`, `inspect`, `compare`
  * (docs/architecture/contracts.md §3).
  */
+import type { ContentPart } from "./media.js";
 import {
   filterExprSchema,
   type FilterCondition,
@@ -514,10 +515,12 @@ export interface InspectItem {
   seqIndex: number;
   status: ItemStatus;
   preview: string | null;
-  /** Полный текст из источника; `null`, если перезагрузить не удалось. */
+  /** Полный текст из источника; `null`, если перезагрузить не удалось или это медиа. */
   content: string | null;
   /** `false` для соседей, подтянутых через `context_window`. */
   target: boolean;
+  /** Медиа-части из `meta.parts`: только пути/метаданные, без base64 и байтов. */
+  parts?: ContentPart[];
 }
 
 export interface InspectResult {
@@ -527,6 +530,40 @@ export interface InspectResult {
   /** `true`, если полный текст недоступен и отдан только preview. */
   contentTruncated: boolean;
   warnings: string[];
+}
+
+const MEDIA_PART_TYPES = new Set<unknown>(["image", "audio", "video", "pdf"]);
+
+/**
+ * Достаёт медиа-части из `items.meta_json` (`meta.parts`). Элемент считается
+ * медиа, если в метаданных есть хотя бы одна часть типа image/audio/video/pdf
+ * с путём; бинарник для такого элемента как UTF-8 не читается.
+ */
+function mediaPartsFromMeta(metaJson: string | null): ContentPart[] | null {
+  if (metaJson === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(metaJson);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const rawParts = (parsed as Record<string, unknown>)["parts"];
+  if (!Array.isArray(rawParts)) return null;
+  const parts: ContentPart[] = [];
+  for (const entry of rawParts) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      continue;
+    }
+    const record = entry as Record<string, unknown>;
+    if (!MEDIA_PART_TYPES.has(record["type"])) continue;
+    const partPath = record["path"];
+    if (typeof partPath !== "string" || partPath.length === 0) continue;
+    parts.push(record as unknown as ContentPart);
+  }
+  return parts.length > 0 ? parts : null;
 }
 
 /** Режим `inspect`: полные тексты выбранных элементов и их соседей. */
@@ -565,16 +602,25 @@ export async function inspectRun(
   const selected = items
     .filter((item) => seqIndexes.has(item.seqIndex))
     .sort((left, right) => left.seqIndex - right.seqIndex);
-  const selectedIds = selected.map((item) => item.itemId);
   const targetSet = new Set(targets);
+
+  const mediaPartsById = new Map<string, ContentPart[] | null>();
+  for (const item of selected) {
+    mediaPartsById.set(item.itemId, mediaPartsFromMeta(item.metaJson));
+  }
+  // Медиа-элементы не пытаемся читать как UTF-8: их полные данные — пути и
+  // метаданные частей из `meta.parts`, а не содержимое файла.
+  const textSelectedIds = selected
+    .filter((item) => mediaPartsById.get(item.itemId) === null)
+    .map((item) => item.itemId);
 
   let contentById = new Map<string, string>();
   const warnings: string[] = [];
-  if (options.loadContent !== undefined && selectedIds.length > 0) {
+  if (options.loadContent !== undefined && textSelectedIds.length > 0) {
     try {
       const loaded = await options.loadContent(
         run,
-        selectedIds,
+        textSelectedIds,
         input.projection,
       );
       contentById = loaded.content;
@@ -585,17 +631,24 @@ export async function inspectRun(
   }
 
   const contentTruncated =
-    options.loadContent === undefined ||
-    selectedIds.some((id) => !contentById.has(id));
+    textSelectedIds.length === 0
+      ? false
+      : options.loadContent === undefined ||
+        textSelectedIds.some((id) => !contentById.has(id));
 
-  const result: InspectItem[] = selected.map((item) => ({
-    itemId: item.itemId,
-    seqIndex: item.seqIndex,
-    status: item.status,
-    preview: item.preview,
-    content: contentById.get(item.itemId) ?? null,
-    target: targetSet.has(item.itemId),
-  }));
+  const result: InspectItem[] = selected.map((item) => {
+    const mediaParts = mediaPartsById.get(item.itemId) ?? null;
+    const base: InspectItem = {
+      itemId: item.itemId,
+      seqIndex: item.seqIndex,
+      status: item.status,
+      preview: item.preview,
+      content: mediaParts === null ? (contentById.get(item.itemId) ?? null) : null,
+      target: targetSet.has(item.itemId),
+    };
+    if (mediaParts !== null) base.parts = mediaParts;
+    return base;
+  });
 
   return { runId: input.runId, items: result, missing, contentTruncated, warnings };
 }

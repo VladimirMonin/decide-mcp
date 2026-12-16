@@ -5,13 +5,17 @@
  * нормализованные ответы; сетевой формат каждого шлюза скрыт за
  * `DecisionProvider` (docs/architecture/providers-and-models.md §1).
  */
+import type { ContentPart } from "../media.js";
 import type { QuestionDef } from "../schema.js";
 import type { ModelAlias, ProviderName } from "../types.js";
 
 export interface ProviderBatchRequest {
   modelAlias: ModelAlias;
-  /** Текст состояния: справочник `guide` и элементы с якорями `[ITEM id="…"]`. */
-  state: string;
+  /**
+   * Состояние запроса: текстовый блок (справочник `guide` и элементы с якорями
+   * `[ITEM id="…"]`) и/или медиа-части с путями/метаданными без base64.
+   */
+  state: ContentPart[];
   /** Внутренние вопросы; адаптер сам переводит `bool → noul`, `options/levels → criteria`. */
   questions: Record<string, QuestionDef>;
   extraHeaders?: Record<string, string>;
@@ -94,6 +98,7 @@ export const PROVIDER_ERROR_KINDS = [
   "bad_request",
   "rate_limited",
   "provider_error",
+  "unsupported_media_for_provider",
 ] as const;
 export type ProviderErrorKind = (typeof PROVIDER_ERROR_KINDS)[number];
 

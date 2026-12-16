@@ -24,6 +24,7 @@ import {
   type Source,
   type TextSource,
 } from "./schema.js";
+import { MediaError, readMediaSource, type ContentPart } from "./media.js";
 import type { RunRecord, RunStore } from "./store.js";
 import { INSPECT_MAX_CONTEXT, selectItemIds } from "./query.js";
 import {
@@ -38,6 +39,8 @@ export type SourceErrorCode =
   | "source_not_found"
   | "source_read_failed"
   | "invalid_source"
+  | "invalid_mime_type"
+  | "media_too_large"
   | "unsupported_source"
   | "run_not_found"
   | "source_item_missing"
@@ -62,6 +65,10 @@ export interface SourceItem {
   /** Путь к файлу и/или номер строки; `null` для inline-текста. */
   sourceRef: string | null;
   meta: Record<string, unknown>;
+  /** Текст и/или медиа-части; для media — только пути и метаданные без base64. */
+  parts: ContentPart[];
+  /** SHA-256 текста (текстовые источники) или байт файла (media). */
+  contentHash: string;
 }
 
 export interface ReadSourceOptions {
@@ -72,6 +79,8 @@ export interface ReadSourceOptions {
   projection?: Projection;
   /** Защита от бесконечной цепочки `from_run` → `from_run`. */
   depth?: number;
+  /** Предохранитель размера медиафайла (байт); по умолчанию 100/50 MiB. */
+  maxMediaBytes?: number;
 }
 
 const MAX_SOURCE_DEPTH = 3;
@@ -226,6 +235,8 @@ function readTextSource(source: TextSource): SourceItem[] {
     seqIndex: index,
     sourceRef: null,
     meta: { ...(item.meta ?? {}) },
+    parts: [{ type: "text", text: item.content }],
+    contentHash: hashContent(item.content),
   }));
 }
 
@@ -247,6 +258,8 @@ function readFileSource(
         seqIndex: 0,
         sourceRef: ref,
         meta: { path: ref, mode: "whole" },
+        parts: [{ type: "text", text: content }],
+        contentHash: hashContent(content),
       },
     ];
   }
@@ -266,6 +279,8 @@ function readFileSource(
       seqIndex: items.length,
       sourceRef: `${ref}#L${lineNumber}`,
       meta: { path: ref, line: lineNumber, mode: "lines" },
+      parts: [{ type: "text", text: line }],
+      contentHash: hashContent(line),
     });
   }
   return items;
@@ -333,6 +348,8 @@ async function readGlobSource(
       seqIndex: items.length,
       sourceRef: ref,
       meta: { path: ref },
+      parts: [{ type: "text", text: content }],
+      contentHash: hashContent(content),
     });
   }
 
@@ -536,6 +553,8 @@ function readJsonlSource(
         projection,
         invalidJson: row.invalidJson,
       },
+      parts: [{ type: "text", text: content }],
+      contentHash: hashContent(content),
     };
   });
 }
@@ -652,7 +671,8 @@ export async function loadRunContent(
     content.set(item.id, item.content);
     if (compareHashes) {
       const stored = storedHashes.get(item.id);
-      if (stored !== undefined && stored !== hashContent(item.content)) {
+      const currentHash = item.contentHash ?? hashContent(item.content);
+      if (stored !== undefined && stored !== currentHash) {
         changed.push(item.id);
       }
     }
@@ -721,6 +741,8 @@ async function readFromRunSource(
         seqIndex: item.seqIndex,
         sourceRef: item.sourceRef,
         meta: parseMeta(item.metaJson),
+        parts: [],
+        contentHash: "",
       })),
   }));
   const allEpisodeIds = new Set(
@@ -743,9 +765,10 @@ async function readFromRunSource(
       candidate.seqs.includes(target.seqIndex),
     );
     const items = episode?.items ?? [];
+    const episodeContent = formatEpisode(items, contentById, target.itemId);
     return {
       id: target.itemId,
-      content: formatEpisode(items, contentById, target.itemId),
+      content: episodeContent,
       seqIndex: target.seqIndex,
       sourceRef: target.sourceRef,
       meta: {
@@ -757,6 +780,8 @@ async function readFromRunSource(
         sourceChanged: changedIds.has(target.itemId),
         episodeChanged: items.some((item) => changedIds.has(item.id)),
       },
+      parts: [{ type: "text", text: episodeContent }],
+      contentHash: hashContent(episodeContent),
     };
   });
 }
@@ -780,5 +805,14 @@ export async function readSource(
       return readJsonlSource(source, options);
     case "from_run":
       return readFromRunSource(source, options);
+    case "media":
+      try {
+        return readMediaSource(source, options);
+      } catch (error) {
+        if (error instanceof MediaError) {
+          throw new SourceError(error.code as SourceErrorCode, error.message);
+        }
+        throw error;
+      }
   }
 }

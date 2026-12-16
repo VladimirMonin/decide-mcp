@@ -66,6 +66,8 @@ const QUESTIONS: Record<string, QuestionDef> = {
   },
 };
 
+const TEXT_STATE = [{ type: "text" as const, text: "state" }];
+
 const RESPONSE = {
   model: "microsoft/microsoft-decision-1-20261009",
   answers: {
@@ -108,11 +110,38 @@ interface CapturedBody {
   questions?: Record<string, Record<string, unknown>>;
 }
 
+test("отклоняет медиа-части в state без сетевого вызова", async () => {
+  const { fetchImpl, calls } = stubFetch([{ body: RESPONSE }]);
+
+  await assert.rejects(
+    createProvider({ fetchImpl }).decide({
+      modelAlias: "ms",
+      state: [
+        { type: "text", text: "state" },
+        {
+          type: "image",
+          path: "frame.png",
+          mimeType: "image/png",
+          bytes: 10,
+          contentHash: "h",
+        },
+      ],
+      questions: { is_code: QUESTIONS.is_code },
+    }),
+    (error: unknown) =>
+      error instanceof ProviderError &&
+      error.kind === "unsupported_media_for_provider" &&
+      error.status === null &&
+      error.retryable === false,
+  );
+  assert.equal(calls.length, 0);
+});
+
 test("берёт ID модели из реестра для активного шлюза", async () => {
   const polza = stubFetch([{ body: RESPONSE }]);
   await createProvider({ fetchImpl: polza.fetchImpl }).decide({
     modelAlias: "jev",
-    state: "state",
+    state: TEXT_STATE,
     questions: { is_code: QUESTIONS.is_code },
   });
   const openrouter = stubFetch([{ body: RESPONSE }]);
@@ -122,7 +151,7 @@ test("берёт ID модели из реестра для активного �
     fetchImpl: openrouter.fetchImpl,
   }).decide({
     modelAlias: "jev",
-    state: "state",
+    state: TEXT_STATE,
     questions: { is_code: QUESTIONS.is_code },
   });
 
@@ -138,7 +167,7 @@ test("переводит внутренние примитивы в noul и crit
 
   await createProvider({ fetchImpl }).decide({
     modelAlias: "ms",
-    state: "state",
+    state: TEXT_STATE,
     questions: QUESTIONS,
   });
 
@@ -173,7 +202,7 @@ test("нормализует вероятности, уверенность и u
 
   const response = await createProvider({ fetchImpl }).decide({
     modelAlias: "ms",
-    state: "state",
+    state: TEXT_STATE,
     questions: QUESTIONS,
   });
 
@@ -224,7 +253,7 @@ test("не отдаёт вероятности score с разреженными
 
   const response = await createProvider({ fetchImpl }).decide({
     modelAlias: "ms",
-    state: "state",
+    state: TEXT_STATE,
     questions: { quality: QUESTIONS.quality },
   });
 
@@ -250,7 +279,7 @@ test("сохраняет отказ модели и несовпадение т�
 
   const response = await createProvider({ fetchImpl }).decide({
     modelAlias: "ms",
-    state: "state",
+    state: TEXT_STATE,
     questions: { is_code: QUESTIONS.is_code, language: QUESTIONS.language },
   });
 
@@ -265,7 +294,7 @@ test("помечает ответ error, если провайдер пропу�
 
   const response = await createProvider({ fetchImpl }).decide({
     modelAlias: "ms",
-    state: "state",
+    state: TEXT_STATE,
     questions: { is_code: QUESTIONS.is_code },
   });
 
@@ -292,7 +321,7 @@ test("ретраит 429 и транзиентные 5xx по документи
 
   const response = await provider.decide({
     modelAlias: "ms",
-    state: "state",
+    state: TEXT_STATE,
     questions: { is_code: QUESTIONS.is_code },
   });
 
@@ -307,7 +336,7 @@ test("сдаётся после трёх повторов на 503", async () =>
   await assert.rejects(
     createProvider({ fetchImpl }).decide({
       modelAlias: "ms",
-      state: "state",
+      state: TEXT_STATE,
       questions: { is_code: QUESTIONS.is_code },
     }),
     (error: unknown) =>
@@ -337,7 +366,7 @@ test("не ретраит 400 BAD_REQUEST (переполнение окна)", 
   await assert.rejects(
     createProvider({ fetchImpl }).decide({
       modelAlias: "ms",
-      state: "state",
+      state: TEXT_STATE,
       questions: { is_code: QUESTIONS.is_code },
     }),
     (error: unknown) =>
@@ -362,7 +391,7 @@ test("отличает safety-блокировку от дефекта запр�
   await assert.rejects(
     createProvider({ fetchImpl }).decide({
       modelAlias: "ms",
-      state: "state",
+      state: TEXT_STATE,
       questions: { is_code: QUESTIONS.is_code },
     }),
     (error: unknown) =>
@@ -390,7 +419,7 @@ test("не принимает не-JSON успешный ответ", async () =
   await assert.rejects(
     createProvider({ fetchImpl }).decide({
       modelAlias: "ms",
-      state: "state",
+      state: TEXT_STATE,
       questions: { is_code: QUESTIONS.is_code },
     }),
     (error: unknown) =>
@@ -410,7 +439,7 @@ test("повторяет сетевой сбой и затем отдаёт prov
   await assert.rejects(
     createProvider({ fetchImpl }).decide({
       modelAlias: "ms",
-      state: "state",
+      state: TEXT_STATE,
       questions: { is_code: QUESTIONS.is_code },
     }),
     (error: unknown) =>

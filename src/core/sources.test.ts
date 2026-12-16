@@ -67,6 +67,10 @@ test("читает text и делает item_id уникальными", async (
     );
     assert.equal(items[0]?.content, "первый");
     assert.deepEqual(items[0]?.meta, { tag: 1 });
+    assert.deepEqual(items[0]?.parts, [{ type: "text", text: "первый" }]);
+    assert.equal(items[0]?.contentHash, hashContent("первый"));
+    assert.deepEqual(items[1]?.parts, [{ type: "text", text: "второй" }]);
+    assert.equal(items[1]?.contentHash, hashContent("второй"));
   } finally {
     cleanup(root);
   }
@@ -88,6 +92,8 @@ test("читает файл целиком и не выпускает путь �
     assert.equal(items[0]?.id, "code.ts");
     assert.equal(items[0]?.content, "const a = 1;");
     assert.equal(items[0]?.sourceRef, "code.ts");
+    assert.deepEqual(items[0]?.parts, [{ type: "text", text: "const a = 1;" }]);
+    assert.equal(items[0]?.contentHash, hashContent("const a = 1;"));
 
     await assert.rejects(
       readSource({ type: "file", path: "../secret.txt" }, { allowedRoot: root }),

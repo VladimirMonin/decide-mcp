@@ -8,11 +8,14 @@
  * - вопрос адресуется ключом `${item_id}__${question_id}`; небезопасный
  *   `item_id` заменяется внутренним `i0001` (обратная таблица — в `refs`);
  * - 2D-бюджет: элементов в батче не больше `maxQuestionsPerRequest / вопросов`,
- *   а `state` + вопросы + overhead не выходят за 80% окна модели;
+ *   а `state` + медиа-токены + вопросы + overhead не выходят за 80% окна модели;
+ * - элемент с медиа-частями всегда идёт отдельным батчем (1 медиа-элемент =
+ *   1 батч на группу вопросов) и не смешивается с другими элементами;
  * - элемент, который не влезает один, помечается `skipped_too_large`;
  * - при safety-блокировке батч делится пополам до изоляции элемента; ошибка
  *   `bad_request` (в том числе переполнение окна) не делится и не ретраится.
  */
+import type { ContentPart } from "./media.js";
 import type { ResolvedModel } from "./registry.js";
 import type { QuestionDef, Rubric } from "./schema.js";
 import type { ModelAlias } from "./types.js";
@@ -24,7 +27,12 @@ import {
   type ProviderErrorKind,
   type ProviderUsage,
 } from "./providers/types.js";
-import { REQUEST_OVERHEAD_TOKENS, estimateTokens, safeRequestLimit } from "./tokenizer.js";
+import {
+  REQUEST_OVERHEAD_TOKENS,
+  estimateMediaTokens,
+  estimateTokens,
+  safeRequestLimit,
+} from "./tokenizer.js";
 
 export const GUIDE_HEADER = "## Справочник правил оценки";
 export const DATA_HEADER = "## Данные для оценки";
@@ -43,6 +51,8 @@ const PER_QUESTION_WINDOW_CAPS: Partial<Record<ModelAlias, number>> = {
 export interface BatcherItem {
   id: string;
   content: string;
+  /** Медиа-части элемента (не-текст); движок передаёт пути/метаданные без base64. */
+  media?: ContentPart[];
 }
 
 export interface BatchLimits {
@@ -77,6 +87,8 @@ export interface PlannedBatch {
   items: PlannedItem[];
   questionIds: string[];
   state: string;
+  /** Медиа-части батча (плоский список); отсутствуют у текстовых батчей. */
+  media?: ContentPart[];
   /** API-ключ → определение вопроса с якорем элемента. */
   questions: Record<string, QuestionDef>;
   /** API-ключ → исходные `item_id` и `question_id`. */
@@ -175,10 +187,15 @@ function anchoredQuestion(
 
 interface MeasuredBatch {
   state: string;
+  media: ContentPart[];
   questions: Record<string, QuestionDef>;
   refs: Record<string, BatchQuestionRef>;
   estimatedTokens: number;
   perQuestionTokens: number;
+}
+
+function hasMediaItem(item: BatcherItem): boolean {
+  return item.media !== undefined && item.media.length > 0;
 }
 
 function measureBatch(
@@ -188,6 +205,7 @@ function measureBatch(
   rubric: Rubric,
 ): MeasuredBatch {
   const state = buildState(guide, items);
+  const media = items.flatMap((item) => item.media ?? []);
   const questions: Record<string, QuestionDef> = {};
   const refs: Record<string, BatchQuestionRef> = {};
 
@@ -201,7 +219,9 @@ function measureBatch(
     }
   }
 
-  const stateTokens = estimateTokens(state);
+  // Медиа-токены входят в state-часть бюджета и считаются один раз для обоих
+  // лимитов (общий запрос и «state + один вопрос»).
+  const stateTokens = estimateTokens(state) + estimateMediaTokens(media);
   const questionsTokens = estimateTokens(JSON.stringify(questions));
   let maxQuestionTokens = 0;
   for (const question of Object.values(questions)) {
@@ -213,6 +233,7 @@ function measureBatch(
 
   return {
     state,
+    media,
     questions,
     refs,
     estimatedTokens:
@@ -240,7 +261,7 @@ function toBatch(
   questionIds: string[],
   measured: MeasuredBatch,
 ): PlannedBatch {
-  return {
+  const batch: PlannedBatch = {
     index,
     modelAlias,
     items,
@@ -250,6 +271,8 @@ function toBatch(
     refs: measured.refs,
     estimatedTokens: measured.estimatedTokens,
   };
+  if (measured.media.length > 0) batch.media = measured.media;
+  return batch;
 }
 
 /** Строит план батчей без сетевых вызовов (он же основа `dry_run`). */
@@ -283,7 +306,12 @@ export function planBatches(options: BatchPlanOptions): BatchPlan {
     for (const item of plannedItems) {
       const candidateItems = [...current, item];
       const candidate = measureBatch(rubric.guide, candidateItems, chunk, rubric);
+      // Медиа-элемент никогда не смешивается с другими элементами: он всегда
+      // уходит отдельным батчем (1 медиа-элемент = 1 батч на группу вопросов).
+      const candidateHasMedia =
+        hasMediaItem(item) || current.some(hasMediaItem);
       const fits =
+        !candidateHasMedia &&
         candidateItems.length <= maxItemsByCount &&
         candidate.estimatedTokens <= safeRequest &&
         candidate.perQuestionTokens <= safePerQuestion;
@@ -440,7 +468,7 @@ function rebuildBatch(
     batch.questionIds,
     plan.rubric,
   );
-  return {
+  const rebuilt: PlannedBatch = {
     ...batch,
     items,
     state: measured.state,
@@ -448,6 +476,12 @@ function rebuildBatch(
     refs: measured.refs,
     estimatedTokens: measured.estimatedTokens,
   };
+  if (measured.media.length > 0) {
+    rebuilt.media = measured.media;
+  } else {
+    delete rebuilt.media;
+  }
+  return rebuilt;
 }
 
 interface RunContext {
@@ -475,7 +509,7 @@ async function runBatch(
     const response = await context.limit(() =>
       context.provider.decide({
         modelAlias: batch.modelAlias,
-        state: batch.state,
+        state: [{ type: "text", text: batch.state }, ...(batch.media ?? [])],
         questions: batch.questions,
       }),
     );

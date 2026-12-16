@@ -377,7 +377,7 @@ test("decide_models отдаёт паспорт и пресеты без сет�
     };
     assert.equal(models.active_provider, "polza");
     assert.equal(models.default_model, "ms");
-    assert.equal(models.models.length, 4);
+    assert.equal(models.models.length, 5);
     assert.equal(
       models.models.find((model) => model.alias === "gemini")?.max_score_levels,
       255,
@@ -846,7 +846,7 @@ test("stdio-сервер пишет в stdout только кадры JSON-RPC",
     const models = JSON.parse(
       modelsResponse.result?.content?.[0]?.text ?? "{}",
     ) as { models?: unknown[]; presets?: string[] };
-    assert.equal(models.models?.length, 4);
+    assert.equal(models.models?.length, 5);
     assert.ok((models.presets ?? []).includes("rubrics/logs_triage.json"));
 
     // И dry_run через stdio: план без сети и без записи.

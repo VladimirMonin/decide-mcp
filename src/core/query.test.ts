@@ -469,6 +469,92 @@ test("inspect не падает, если источник исчез: отда�
   }
 });
 
+test("inspect медиа: parts из meta, content null, загрузчик — только для текстовых", async () => {
+  const store = new RunStore(":memory:");
+  const runId = "run_media";
+  const mediaPart = {
+    type: "image" as const,
+    path: "frame.png",
+    mimeType: "image/png",
+    bytes: 68,
+    resolution: "low" as const,
+    contentHash: "abc123",
+  };
+  try {
+    store.createRun({
+      runId,
+      createdAt: "2026-12-16T10:00:00.000Z",
+      provider: "google",
+      modelAlias: "gemini2",
+      modelId: "gemini-decision-2",
+      scope: "per_item",
+      sourceJson: JSON.stringify({ type: "media", path: "frame.png" }),
+      rubricJson: "{}",
+      itemsTotal: 2,
+    });
+    store.addItems(runId, [
+      {
+        itemId: "frame.png",
+        seqIndex: 0,
+        sourceRef: "frame.png",
+        meta: {
+          path: "frame.png",
+          kind: "image",
+          mimeType: "image/png",
+          bytes: 68,
+          parts: [mediaPart],
+        },
+        preview: "[media image/png 68B low]",
+        contentHash: "abc123",
+        status: "ok",
+      },
+      {
+        itemId: "note.txt",
+        seqIndex: 1,
+        sourceRef: "note.txt",
+        meta: { path: "note.txt" },
+        preview: "заметка",
+        contentHash: "h2",
+        status: "ok",
+      },
+    ]);
+
+    const requested: string[][] = [];
+    const result = await inspectRun(
+      store,
+      { runId, itemIds: ["frame.png", "note.txt"] },
+      {
+        loadContent: async (_run, itemIds) => {
+          requested.push(itemIds);
+          return {
+            content: new Map(itemIds.map((itemId) => [itemId, `content:${itemId}`])),
+          };
+        },
+      },
+    );
+
+    assert.deepEqual(requested, [["note.txt"]]);
+    assert.equal(result.contentTruncated, false);
+    const mediaItem = result.items.find((item) => item.itemId === "frame.png");
+    assert.ok(mediaItem);
+    assert.equal(mediaItem.content, null);
+    assert.equal(mediaItem.target, true);
+    assert.deepEqual(mediaItem.parts, [mediaPart]);
+    const textItem = result.items.find((item) => item.itemId === "note.txt");
+    assert.ok(textItem);
+    assert.equal(textItem.content, "content:note.txt");
+    assert.equal(textItem.parts, undefined);
+
+    // Только медиа и без загрузчика: метаданные полные, textTruncated = false.
+    const onlyMedia = await inspectRun(store, { runId, itemIds: ["frame.png"] });
+    assert.equal(onlyMedia.contentTruncated, false);
+    assert.equal(onlyMedia.items[0]?.content, null);
+    assert.deepEqual(onlyMedia.items[0]?.parts, [mediaPart]);
+  } finally {
+    store.close();
+  }
+});
+
 test("compare считает расхождение, совпадения и контрасты", () => {
   const { store, runId, compareRunId } = seed();
   try {

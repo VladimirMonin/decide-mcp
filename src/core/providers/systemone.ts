@@ -11,6 +11,7 @@
  * - ключи `item_id__question_id` возвращаются дословно;
  * - `probabilities` приходят словарём и для `choice`, и для `score`.
  */
+import { isMediaPart, joinTextParts } from "../media.js";
 import { getModel } from "../registry.js";
 import {
   toProviderQuestion,
@@ -393,9 +394,16 @@ export class SystemOneProvider implements DecisionProvider {
 
   async decide(request: ProviderBatchRequest): Promise<ProviderBatchResponse> {
     const model = getModel(request.modelAlias, this.name);
+    if (request.state.some(isMediaPart)) {
+      throw new ProviderError(
+        "unsupported_media_for_provider",
+        `Провайдер ${this.name} (${model.modelId}) не поддерживает медиа-части в state`,
+        { status: null, retryable: false },
+      );
+    }
     const body = {
       model: model.modelId,
-      state: request.state,
+      state: joinTextParts(request.state),
       questions: mapQuestions(request.questions),
     };
 

@@ -464,3 +464,125 @@ test("маппит всю рубрику и отклоняет box при мап
       error instanceof SchemaError && error.code === "unsupported_in_mvp",
   );
 });
+
+// --- media source -----------------------------------------------------------
+
+test("принимает media с path или непустым paths и полными настройками", () => {
+  const single = sourceSchema.safeParse({
+    type: "media",
+    path: "report.pdf",
+    kind: "pdf",
+    resolution: "medium",
+    layers: ["page_text", "page_image"],
+    pages: { start: 1, end: 3 },
+  });
+  assert.ok(single.success);
+  assert.equal(single.data.type, "media");
+
+  const many = sourceSchema.safeParse({
+    type: "media",
+    paths: ["frames/a.png", "frames/b.png"],
+    kind: "image",
+    resolution: "ultra_high",
+  });
+  assert.ok(many.success);
+
+  const video = sourceSchema.safeParse({
+    type: "media",
+    path: "clip.mp4",
+    kind: "video",
+    resolution: "low",
+    fps: 2,
+    layers: ["frames", "audio"],
+  });
+  assert.ok(video.success);
+});
+
+test("media требует ровно одно из path/paths и непустой paths", () => {
+  assert.ok(!sourceSchema.safeParse({ type: "media" }).success);
+  assert.ok(
+    !sourceSchema.safeParse({
+      type: "media",
+      path: "a.png",
+      paths: ["b.png"],
+    }).success,
+  );
+  assert.ok(!sourceSchema.safeParse({ type: "media", paths: [] }).success);
+});
+
+test("media отклоняет неизвестные поля, пустые layers и плохой fps", () => {
+  assert.ok(
+    !sourceSchema.safeParse({ type: "media", path: "a.png", extra: 1 }).success,
+  );
+  assert.ok(
+    !sourceSchema.safeParse({ type: "media", path: "a.mp4", layers: [] }).success,
+  );
+  for (const fps of [0, -1, 24.1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.ok(
+      !sourceSchema.safeParse({ type: "media", path: "a.mp4", fps }).success,
+      `fps=${String(fps)}`,
+    );
+  }
+  assert.ok(
+    sourceSchema.safeParse({ type: "media", path: "a.mp4", fps: 24 }).success,
+  );
+});
+
+test("media отклоняет неверные pages и комбинации настроек с явным kind", () => {
+  assert.ok(
+    !sourceSchema.safeParse({
+      type: "media",
+      path: "a.pdf",
+      kind: "pdf",
+      pages: { start: 3, end: 2 },
+    }).success,
+  );
+  assert.ok(
+    !sourceSchema.safeParse({
+      type: "media",
+      path: "a.pdf",
+      kind: "pdf",
+      pages: { start: 0 },
+    }).success,
+  );
+  assert.ok(
+    !sourceSchema.safeParse({
+      type: "media",
+      path: "a.png",
+      kind: "image",
+      fps: 2,
+    }).success,
+  );
+  assert.ok(
+    !sourceSchema.safeParse({
+      type: "media",
+      path: "a.mp4",
+      kind: "video",
+      resolution: "ultra_high",
+    }).success,
+  );
+  assert.ok(
+    !sourceSchema.safeParse({
+      type: "media",
+      path: "a.pdf",
+      kind: "pdf",
+      layers: ["frames"],
+    }).success,
+  );
+  assert.ok(
+    !sourceSchema.safeParse({
+      type: "media",
+      path: "a.wav",
+      kind: "audio",
+      resolution: "low",
+    }).success,
+  );
+  assert.ok(
+    !sourceSchema.safeParse({
+      type: "media",
+      path: "a.mp4",
+      kind: "video",
+      layers: ["frames", "page_text"],
+    }).success,
+  );
+});

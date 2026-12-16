@@ -4,9 +4,16 @@ import { batchLimitsFor, planBatches } from "./batcher.js";
 import { MODEL_REGISTRY, getModel, listModels } from "./registry.js";
 import { MODEL_ALIASES } from "./types.js";
 
-test("реестр содержит четыре стартовые модели", () => {
+test("реестр содержит пять моделей, включая gemini2", () => {
   assert.deepEqual(Object.keys(MODEL_REGISTRY).sort(), [...MODEL_ALIASES].sort());
-  assert.equal(listModels("polza").length, 4);
+  assert.equal(MODEL_ALIASES.length, 5);
+  assert.ok(MODEL_ALIASES.includes("gemini2"));
+  assert.equal(listModels("polza").length, 5);
+  assert.equal(listModels("openrouter").length, 5);
+  assert.deepEqual(
+    listModels("google").map((model) => model.alias),
+    ["gemini2"],
+  );
 });
 
 test("окна контекста совпадают с каталогом Polza на 2026-11-22", () => {
@@ -25,9 +32,56 @@ test("ID моделей различаются для Jev на Polza и OpenRout
   );
 });
 
-test("мультимодальность в MVP выключена", () => {
+test("на Polza медиа выключено у всех моделей, включая gemini2 до probe", () => {
   for (const model of listModels("polza")) {
-    assert.equal(model.supportsMedia, false);
+    assert.equal(model.supportsMedia, false, model.alias);
+  }
+});
+
+test("паспорт gemini2: ID, лимиты и поддержка медиа по провайдерам", () => {
+  const passport = MODEL_REGISTRY.gemini2;
+  assert.deepEqual(passport.providerModelIds, {
+    google: "gemini-decision-2",
+    openrouter: "google/gemini-decision-2",
+    polza: "google/gemini-decision-2",
+  });
+  assert.equal(passport.contextWindow, 262_144);
+  assert.equal(passport.maxCompletionTokens, null);
+  assert.equal(passport.maxQuestionsPerRequest, 1000);
+  assert.equal(passport.maxQuestionsSource, "docs");
+  assert.equal(passport.maxScoreLevels, 255);
+  assert.equal(passport.recommendedScoreLevels, 10);
+  assert.equal(passport.polzaInputPriceRubPerMillion, 0);
+  assert.equal(passport.limitsSource, "docs");
+  assert.equal(passport.supportsMedia, true);
+  assert.deepEqual(passport.supportsMediaByProvider, {
+    google: true,
+    openrouter: true,
+    polza: false,
+  });
+  assert.match(passport.recommendedFor, /1000/);
+  assert.match(passport.recommendedFor, /262K/);
+
+  const google = getModel("gemini2", "google");
+  assert.equal(google.modelId, "gemini-decision-2");
+  assert.equal(google.supportsMedia, true);
+  assert.equal(google.contextWindow, 262_144);
+  assert.equal(google.maxQuestionsPerRequest, 1000);
+  assert.equal(getModel("gemini2", "openrouter").modelId, "google/gemini-decision-2");
+  assert.equal(getModel("gemini2", "openrouter").supportsMedia, true);
+  assert.equal(getModel("gemini2", "polza").modelId, "google/gemini-decision-2");
+  assert.equal(getModel("gemini2", "polza").supportsMedia, false);
+});
+
+test("стартовые модели недоступны на google, getModel бросает понятную ошибку", () => {
+  for (const alias of ["gemini", "ms", "jev", "luna"] as const) {
+    assert.throws(
+      () => getModel(alias, "google"),
+      (error: unknown) =>
+        error instanceof Error && /google/.test(error.message) && new RegExp(alias).test(error.message),
+    );
+    assert.equal(getModel(alias, "polza").supportsMedia, false);
+    assert.equal(getModel(alias, "openrouter").supportsMedia, false);
   }
 });
 
@@ -82,4 +136,5 @@ test("тарифы Polza за 1M входных токенов", () => {
   assert.equal(MODEL_REGISTRY.ms.polzaInputPriceRubPerMillion, 4.92);
   assert.equal(MODEL_REGISTRY.jev.polzaInputPriceRubPerMillion, 17.09);
   assert.equal(MODEL_REGISTRY.luna.polzaInputPriceRubPerMillion, 11.72);
+  assert.equal(MODEL_REGISTRY.gemini2.polzaInputPriceRubPerMillion, 0);
 });
