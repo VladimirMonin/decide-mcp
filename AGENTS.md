@@ -7,8 +7,8 @@
 Перед написанием или изменением любого кода сверяйся с документацией в папке `docs/`:
 
 1. `docs/architecture/system.md` — слои, структура каталогов, схема SQLite и правила безопасности.
-2. `docs/architecture/contracts.md` — точные JSON-схемы рубрик, источников и MCP-инструментов (`decide_run`, `decide_query`, `decide_models`).
-3. `docs/architecture/providers-and-models.md` — интерфейс `DecisionProvider`, различия Polza AI и OpenRouter, `MODEL_REGISTRY`, расчёт токенов и батчинг.
+2. `docs/architecture/contracts.md` — точные JSON-схемы рубрик, источников (включая `media` и `ContentPart[]`), MCP-инструментов (`decide_run`, `decide_query`, `decide_models`), диапазонов `noul`/`score.confidence` и кодов ошибок.
+3. `docs/architecture/providers-and-models.md` — интерфейс `DecisionProvider`, различия Google AI Studio / Polza AI / OpenRouter, `MODEL_REGISTRY` (включая `gemini2`), медиа-токенизатор, расчёт токенов и батчинг.
 4. `docs/guides/ru/rubrics-and-funnels.md` — правила составления рубрик и 4-этапная воронка анализа логов.
 5. `docs/plans/mvp-scope.md` — строгий объём MVP и список того, что делать НЕ нужно.
 6. `docs/guides/ru/cookbook-use-cases.md` — прикладные паттерны из документации TypeSafe AI, Google, OpenAI и Microsoft.
@@ -20,9 +20,9 @@
 * **Никаких «сырых» данных в ответ агенту.** `decide_run` всегда пишет все оценки в SQLite и возвращает только сводку и ограниченный топ (`return_top`), чтобы не забивать контекст основного агента.
 * **Единый внутренний стандарт примитивов.** Внутри рубрик используются `bool`, `choice`, `score` (и зарезервированный `box`). Перевод `bool -> noul` (или `predicate`) выполняется строго внутри провайдера.
 * **Никогда не терять прогон из-за одного токсичного фрагмента.** При `HTTP 400` (safety / content_blocked) батчер обязан делить упавший батч пополам (бинарный поиск проблемного элемента) и помечать только проблемный элемент статусом `safety_blocked`, а не `p = 0.01`.
-* **Ограничение скоупа MVP.** Не добавляй в MVP мультимодальность (`box`, фото, аудио, PDF), Pi-плагин, прямые адаптеры мимо `/api/v1/systemone` и произвольный сырой SQL от агента. Всё это заложено интерфейсами на этап v2.
-* **Безопасность путей.** Все файловые источники (`glob`, `file`, `jsonl`) обязаны проверяться на выход за пределы `DECIDE_ALLOWED_ROOT` и автоматически исключать `.git`, `node_modules`, `dist` и бинарные файлы.
-* **Сначала Шаг 0.** Реальные ответы и лимиты Polza уже зафиксированы в `fixtures/`; до батчера закрой OpenRouter и проверку safety/overflow. См. [verification](docs/verification/step0-smoke-2026-11-22.md).
+* **Мультимодальность и Google Decisions API (v2).** `gemini2` (`gemini-decision-2`), источник `media` (изображения, аудио, видео, PDF), `ContentPart[]` без base64 в ядре/SQLite, `GoogleDecisionsProvider` (Google AI Studio v1beta + Files API) и мультимодальный `state` OpenRouter спроектированы в `contracts.md` и `providers-and-models.md`. Для Polza AI `google/gemini-decision-2` остаётся `supportsMedia: false` до появления модели и живого probe. `box`, Pi-плагин и произвольный сырой SQL от агента остаются вне объёма до отдельного согласования; код расширений не писать без согласованного плана.
+* **Безопасность путей.** Все файловые источники (`glob`, `file`, `jsonl`, `media`) обязаны проверяться на выход за пределы `DECIDE_ALLOWED_ROOT` (включая `realpath`). Текстовый `glob` остаётся текстовым и автоматически исключает `.git`, `node_modules`, `dist` и бинарные файлы; медиа передаётся только через явный `type: "media"` с проверкой MIME и лимитов размера.
+* **Сначала Шаг 0.** Реальные ответы и лимиты Polza AI зафиксированы в `fixtures/` и [отчёте](docs/verification/step0-smoke-2026-11-22.md); пробы safety/overflow — в `fixtures/probes/`; нативный Google Decisions API (`gemini-decision-2`, v1beta, медиа) — в [отчёте 2026-12-16](docs/verification/step0-gemini-d2-2026-12-16.md) и `fixtures/google-gemini-d2-*.json`. OpenRouter live probe остаётся NOT RUN (нет `OPENROUTER_API_KEY`); новые адаптеры/форматы не пишутся без живой пробы или явного проектного решения владельца.
 * **Сначала скриптовая проба, потом код.** Никогда не пиши адаптер под внешнее API по описанию из документации. Сначала короткий скрипт-проба против живого API, зафиксируй фактический формат в `fixtures/` и в отчёте, и только потом пиши код. Обидно писать код под API, которое работает не так, как ожидалось.
 
 ## Инструкции по trigger
@@ -35,8 +35,8 @@
 
 ## Платные запросы
 
-- Живые запросы к Polza AI/OpenRouter разрешены без отдельного согласования.
-- Каждый платный прогон помечай `[PAID]` в команде, выводе и отчёте: шлюз, модели, фактическая стоимость из `usage.cost_rub`.
+- Живые запросы к Polza AI/OpenRouter и Google AI Studio Decisions API разрешены без отдельного согласования.
+- Каждый платный прогон помечай `[PAID]` в команде, выводе и отчёте: шлюз, модели, фактическая стоимость из `usage.cost_rub` / `usage.cost`; для нативного Google API стоимость не отдаётся — указывай токены и оценку `costUsd` по `$0.10 / 1M` входных. Для приватных медиа в Google использовать платный тариф, не free tier.
 - Сначала `--catalog-only` или `dry_run`, затем минимальный живой вызов. Не повторяй платный прогон без причины.
 - Ключи только в `.env`; не выводить в чат, логи, fixtures и коммиты.
 
@@ -46,6 +46,6 @@
 
 ## Состояние репозитория
 
-Каркас готов: `package.json`, `tsconfig.json`, `src/core/{types,config,registry}.ts`, `src/cli/smoke.ts`, тесты и `fixtures/`. Проверено 2026-11-22: `npm run build` — 0, `npm test` — 13/13, `npm run smoke` — 4/4 моделей Polza, итог 0.01617212 ₽ ([verification](docs/verification/step0-smoke-2026-11-22.md)).
+Ядро, батчер, SQLite-store, query-движок, `SystemOneProvider` и MCP-сервер реализованы; проверено 2026-12-16: `npm run build` — 0, `npm test` — 130/130 pass. Шаг 0 Polza AI (`google/gemini-decision-1` и др.) — [отчёт 2026-11-22](docs/verification/step0-smoke-2026-11-22.md); пробы safety/overflow — [отчёт 2026-11-22](docs/verification/probes-safety-overflow-2026-11-22.md); нативный Google Decisions API (`gemini-decision-2`) — [отчёт 2026-12-16](docs/verification/step0-gemini-d2-2026-12-16.md).
 
-Ещё не реализованы: `schema.ts`, `tokenizer.ts`, `sources.ts`, `prefilter.ts`, `store.ts`, `query.ts`, `engine.ts`, `providers/systemone.ts`, `servers/mcp.ts`. `npm run start:mcp` — целевая команда. OpenRouter, safety- и overflow-поведение не проверены.
+Спроектированы, но ещё не реализованы: `gemini2`, источник `media`/`ContentPart[]`, `GoogleDecisionsProvider` (`src/core/providers/google.ts`), медиа-токенизатор/медиа-батчинг, мультимодальный `state` OpenRouter и обновлённые схемы MCP. Открытые live-проверки: OpenRouter — NOT RUN (нет ключа); PDF и высокие разрешения медиа на живом API — docs-only до отдельных проб.
