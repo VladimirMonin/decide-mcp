@@ -13,10 +13,11 @@ summary: "Маршруты к архитектуре, контрактам, ру
 
 `decide-mcp` — универсальный движок анализа кода, логов, тестов и агентских сессий на decision-моделях. Ядро само читает данные с диска, режет их на безопасные батчи, сохраняет сырые вероятности в локальный SQLite и возвращает основному агенту только сводку и ограниченный топ. Быстрый старт, `.env` и подключение MCP — в [корневом README](../README.md).
 
-**Состояние репозитория (2026-12-16):** ядро, батчер, SQLite-store, движок запросов, MCP-сервер и `SystemOneProvider` (Polza AI) реализованы; `npm run build` — 0, `npm test` — 130/130 pass. Шаг 0 Polza AI и пробы safety/overflow закрыты отчётами; нативный Google Decisions API (`gemini-decision-2`, v1beta) проверен живой пробой — [отчёт](verification/step0-gemini-d2-2026-12-16.md). Архитектура и контракты для `gemini2`, источника `media` и провайдера `google` зафиксированы в [contracts](architecture/contracts.md) и [providers-and-models](architecture/providers-and-models.md), но код этих расширений ещё не реализован; OpenRouter live probe — NOT RUN (нет `OPENROUTER_API_KEY`).
+**Состояние репозитория (2026-12-16):** ядро, батчер, SQLite-store, движок запросов, MCP-сервер, `SystemOneProvider` (Polza/OpenRouter), `GoogleDecisionsProvider`, `gemini2` и мультимедиа-источник (`media`/`ContentPart[]`) реализованы; `npm run build` — 0, `npm test` — 190/190 pass, живой E2E через `DecisionEngine` (`google`/`gemini2`: изображение, аудио, видео через Files API) пройден. Шаг 0 Polza AI и пробы safety/overflow закрыты отчётами; нативный Google Decisions API (`gemini-decision-2`, v1beta) и медиа проверены — [отчёт](verification/step0-gemini-d2-2026-12-16.md) и [providers-and-models](architecture/providers-and-models.md) §2. Открытые live-проверки: OpenRouter-медиа — NOT RUN (нет `OPENROUTER_API_KEY`); PDF и высокие `resolution` на живом Google API не проверялись; Polza для `gemini2` — `supportsMedia: false` до живого probe.
 
 | Вопрос | Основной источник | Как читать |
 |---|---|---|
+| Как настроить `.env`, `mcpServers` и запустить мультимедиа | [Корневой README](../README.md) | Google AI Studio / Polza / OpenRouter, раздел «Мультимедиа (быстрый старт)» и примеры `decide_run` |
 | Как устроены слои, потоки данных и SQLite | [Архитектура](architecture/system.md) | До изменения границ `core/`, `servers/` и схемы БД; включает модули `media.ts`, `providers/google.ts` и хранение медиа без base64 |
 | Какие точные схемы и MCP-инструменты | [Контракты](architecture/contracts.md) | Единый источник правды для `schema.ts` и `servers/mcp.ts`; здесь `Source`/`media`, `ContentPart[]`, диапазоны `noul`/`score.confidence`, коды ошибок |
 | Как настроить провайдеров, модели и батчинг | [Провайдеры и модели](architecture/providers-and-models.md) | До работы с Google AI Studio, Polza AI, OpenRouter, `gemini2`, `MODEL_REGISTRY`, медиа-токенизатором и батчером |
@@ -25,7 +26,7 @@ summary: "Маршруты к архитектуре, контрактам, ру
 | Какие паттерны проверены вендорами | [Кукбук](guides/ru/cookbook-use-cases.md) | При выборе примитива, модели и порогов |
 | Что входит в MVP и в каком порядке | [План MVP](plans/mvp-scope.md) | До реализации: здесь же список того, что делать не нужно |
 | Что фактически проверено на Шаге 0 (Polza AI) | [Отчёт Шага 0](verification/step0-smoke-2026-11-22.md) | Реальные ответы, лимиты, стоимость и расхождения |
-| Нативный Google Decisions API и мультимедиа (`gemini-decision-2`) | [Отчёт Шага 0 — Gemini Decision 2](verification/step0-gemini-d2-2026-12-16.md) | Текст, image low/medium, аудио, видео через Files API, ошибка MIME, точная схема медиа-блоков и `usage` |
+| Нативный Google Decisions API и мультимедиа (`gemini-decision-2`) | [Отчёт Шага 0 — Gemini Decision 2](verification/step0-gemini-d2-2026-12-16.md) | Текст, image low/medium, аудио, видео через Files API, ошибка MIME, точная схема медиа-блоков и `usage`; фактические цифры E2E — в [providers-and-models](architecture/providers-and-models.md) §2 |
 | Чем различаются инструменты анализа | [Проверка инструментов](verification/tools-check-2026-11-22.md) | decide-mcp и codebase-memory на коде decide-core |
 | Что проверено в двух живых аудитах | [Аудит WVM](verification/audit-wvm-2026-11-23.md) и [аудит pi-memory](verification/audit-memory-2026-11-23.md) | Реальные цифры, находки и цена прогонов 2026-11-23 |
 | Масштабный аудит Python-кода (`432K` строк) | [Полевой аудит](verification/field-audit-large-python-tests-2026-12-09.md) | Сравнение `gemini`/`luna`/`jev`/`ms`, экономика `71.31 ₽`, уроки по рубрикам и воронке |
@@ -52,7 +53,7 @@ summary: "Маршруты к архитектуре, контрактам, ру
 
 ## Актуальность
 
-Требование, реализация, план и выполненная проверка различаются. `status: draft` у политик и инструкций означает, что текст ещё не подтверждён полной реализацией. Дата редакции не равна сверке кода. Фактический срез Шага 0 Polza AI — в [отчёте](verification/step0-smoke-2026-11-22.md), нативного Google Decisions API — в [отчёте](verification/step0-gemini-d2-2026-12-16.md); архитектурные разделы про `gemini2`/медиа/`google` — проектное требование до реализации, владельцы обновляют затронутые документы в том же логическом результате.
+Требование, реализация, план и выполненная проверка различаются. `status: draft` у политик и инструкций означает, что текст ещё не подтверждён полной реализацией. Дата редакции не равна сверке кода. Фактический срез Шага 0 Polza AI — в [отчёте](verification/step0-smoke-2026-11-22.md), нативного Google Decisions API — в [отчёте](verification/step0-gemini-d2-2026-12-16.md). `gemini2`, `media`/`ContentPart[]` и `google` реализованы и подтверждены офлайн-тестами 190/190 и живым E2E; OpenRouter-медиа, PDF и высокие `resolution` на живом API остаются NOT RUN.
 
 ## Поддержка
 

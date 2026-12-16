@@ -234,6 +234,8 @@ export interface ImagePart {
   resolution?: MediaResolution;
   /** SHA-256 байт файла; в SQLite сводный хэш элемента — items.content_hash. */
   contentHash: string;
+  /** Необязательная длительность (у изображений обычно не используется). */
+  durationSec?: number;
 }
 
 export interface AudioPart {
@@ -242,6 +244,8 @@ export interface AudioPart {
   mimeType: string;
   bytes: number;
   contentHash: string;
+  /** Длительность из ffprobe, если доступна. */
+  durationSec?: number;
 }
 
 export interface VideoPart {
@@ -253,6 +257,8 @@ export interface VideoPart {
   fps?: number;
   layers?: VideoLayer[];
   contentHash: string;
+  /** Длительность из ffprobe, если доступна. */
+  durationSec?: number;
 }
 
 export interface PdfPart {
@@ -264,6 +270,8 @@ export interface PdfPart {
   layers?: PdfLayer[];
   pages?: { start?: number; end?: number };
   contentHash: string;
+  /** Число страниц PDF (из метаданных/разбора файла). */
+  pageCount?: number;
 }
 
 export interface SourceItem {

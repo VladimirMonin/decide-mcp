@@ -2,9 +2,10 @@
 
 Универсальный движок на TypeScript для массового анализа кода, логов, тестов и многошаговых агентских сессий с помощью моделей принятия решений (**System One / Decision Models**).
 
-Работает через единый стандартный протокол `POST /api/v1/systemone` с поддержкой двух шлюзов:
-* **Polza AI** (основной шлюз MVP для работы из РФ);
-* **OpenRouter** (полная совместимость переключением конфигурации).
+Работает через три шлюза:
+* **Google AI Studio** — нативный Decisions API (`v1beta`, `gemini2` / `gemini-decision-2`, поддержка мультимедиа);
+* **Polza AI** — протокол System One `POST /api/v1/systemone` (для `gemini2` пока текст, `supportsMedia: false` до живого probe);
+* **OpenRouter** — протокол System One и мультимодальный `state` для `gemini2` (живой probe медиа пока NOT RUN).
 
 Главная идея архитектуры: **данные с диска не проходят через контекст основного агента**. Агент передаёт путь к файлам (или `run_id` прошлого прогона), имя модели и JSON-рубрику. Ядро само читает данные, режет их на безопасные батчи, запрашивает decision-модель, сохраняет сырые вероятности в локальный файл SQLite и возвращает агенту только короткую сводку и топ находок.
 
@@ -12,14 +13,15 @@
 
 ## Стартовые модели MVP
 
-| Алиас | ID на Polza AI | ID на OpenRouter | Окно контекста | Лимит вопросов | Основное применение |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `gemini` | `google/gemini-decision-1` | `google/gemini-decision-1` | 262K | до 1 000 | Широкий скрининг (до 1 000 элементов за 1 вызов), первый этап воронок |
-| `ms` | `microsoft/microsoft-decision-1` | `microsoft/microsoft-decision-1` | 33K (32 768) | в рамках окна (мягкий лимит ~150) | Локальная проверка коротких шагов, вызовы инструментов (When2Call) |
-| `jev` | `typesafe/jev` | `typesafe/jev-1.14` | 64K (до 262K) | до 256 на Polza AI | Базовая рабочая модель для кода и текстов, лучшая калибровка вероятностей |
-| `luna` | `openai/gpt-6-luna-decisions` | `openai/gpt-6-luna-decisions` | до 1,05M* | до 400 | Длинные истории диалогов и крупные модули |
+| Алиас | ID на Google | ID на Polza AI | ID на OpenRouter | Окно контекста | Лимит вопросов | Основное применение |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `gemini2` | `gemini-decision-2` | `google/gemini-decision-2` | `google/gemini-decision-2` | 262K (262 144) | до 1 000 на Google | Мультимодальные проверки (изображения, аудио, видео, PDF), длинный контекст |
+| `gemini` | — | `google/gemini-decision-1` | `google/gemini-decision-1` | 262K | до 1 000 | Широкий скрининг (до 1 000 элементов за 1 вызов), первый этап воронок |
+| `ms` | — | `microsoft/microsoft-decision-1` | `microsoft/microsoft-decision-1` | 33K (32 768) | в рамках окна (мягкий лимит ~150) | Локальная проверка коротких шагов, вызовы инструментов (When2Call) |
+| `jev` | — | `typesafe/jev` | `typesafe/jev-1.14` | 64K (до 262K) | до 256 на Polza AI | Базовая рабочая модель для кода и текстов, лучшая калибровка вероятностей |
+| `luna` | — | `openai/gpt-6-luna-decisions` | `openai/gpt-6-luna-decisions` | до 1,05M* | до 400 | Длинные истории диалогов и крупные модули |
 
-*\*Точный `context_length` на прокси Polza AI проверяется и фиксируется на Шаге 0 через `GET /api/v1/models/catalog`.*
+*\*Точный `context_length` на прокси Polza AI проверяется и фиксируется на Шаге 0 через `GET /api/v1/models/catalog`. `gemini2` на Polza AI — текст и `supportsMedia: false` до появления модели и живого probe; на Google и OpenRouter `supportsMedia: true`.*
 
 ---
 
@@ -33,14 +35,17 @@ decide-core/
 ├── package.json / package-lock.json / tsconfig.json
 ├── src/
 │   ├── core/
-│   │   ├── types.ts                   # Алиасы моделей и провайдеров
-│   │   ├── config.ts                  # Загрузка .env и валидация конфигурации
-│   │   ├── registry.ts                # MODEL_REGISTRY на четыре модели
-│   │   ├── config.test.ts
-│   │   └── registry.test.ts
+│   │   ├── types.ts / config.ts / registry.ts
+│   │   ├── schema.ts / media.ts / sources.ts / prefilter.ts
+│   │   ├── tokenizer.ts / batcher.ts / store.ts / query.ts / engine.ts
+│   │   └── providers/
+│   │       ├── types.ts
+│   │       ├── systemone.ts           # Polza AI и OpenRouter
+│   │       └── google.ts              # GoogleDecisionsProvider (v1beta + Files API)
+│   ├── servers/
+│   │   └── mcp.ts                     # stdio MCP-сервер (3 инструмента)
 │   └── cli/
-│       ├── smoke.ts                   # Шаг 0: каталог и живые ответы четырёх моделей
-│       └── smoke.test.ts
+│       └── smoke.ts                   # Шаг 0: каталог и живые ответы моделей
 ├── fixtures/                          # Сырые ответы Шага 0 (синтетические данные)
 ├── docs/
 │   ├── README.md                      # Навигация по документации
@@ -69,7 +74,7 @@ decide-core/
     └── agent_funnel_stage3.json       # Этап 3 воронки: кластеризация первопричин
 ```
 
-**Состояние на 2026-11-22:** каркас и Шаг 0 для Polza AI готовы — `npm run build`, 13 тестов и smoke четырёх моделей прошли. Формат провайдера и расхождения описаны в [отчёте Шага 0](docs/verification/step0-smoke-2026-11-22.md). MCP-сервер, батчер, store и engine ещё не реализованы; `npm run start:mcp` — целевая команда.
+**Состояние на 2026-12-16:** ядро, MCP-сервер, `SystemOneProvider`, `GoogleDecisionsProvider`, `gemini2`, источник `media`/`ContentPart[]`, медиа-токенизатор и медиа-батчинг реализованы — `npm run build` (exit 0), `npm test` (190/190 pass), живой E2E через `DecisionEngine` (`google`/`gemini2`: изображение, аудио, видео через Files API) пройден. Формат провайдера и расхождения — в [отчёте Шага 0 Polza](docs/verification/step0-smoke-2026-11-22.md) и [отчёте Шага 0 Gemini Decision 2](docs/verification/step0-gemini-d2-2026-12-16.md). Открытые live-проверки: OpenRouter-медиа (нет ключа), PDF и высокие `resolution` на Google.
 
 ---
 
@@ -95,19 +100,21 @@ npm test
 Создайте файл `.env` в корне проекта (не коммитить в Git). Готовый шаблон — [`.env.example`](.env.example):
 
 ```env
-# Активный провайдер по умолчанию: polza | openrouter
-DECIDE_PROVIDER=polza
+# Активный провайдер по умолчанию: polza | openrouter | google
+DECIDE_PROVIDER=google
 
 # Ключи доступа
 POLZA_API_KEY=your_polza_api_key_here
 OPENROUTER_API_KEY=your_openrouter_api_key_here
+GEMINI_API_KEY=your_gemini_api_key_here
 
 # Опционально: переопределение базовых URL
 POLZA_BASE_URL=https://polza.ai/api/v1
 OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
+GEMINI_BASE_URL=https://generativelanguage.googleapis.com
 
-# Модель по умолчанию (алиас из MODEL_REGISTRY: jev | gemini | ms | luna)
-DECIDE_DEFAULT_MODEL=jev
+# Модель по умолчанию (алиас из MODEL_REGISTRY: jev | gemini | gemini2 | ms | luna)
+DECIDE_DEFAULT_MODEL=gemini2
 
 # Ограничения и хранение
 DECIDE_DB_PATH=.decide-mcp/runs.sqlite
@@ -115,6 +122,8 @@ DECIDE_ALLOWED_ROOT=.
 DECIDE_MAX_CONCURRENCY=4
 DECIDE_TIMEOUT_MS=30000
 ```
+
+Для нативного Google используйте `DECIDE_PROVIDER=google`, `GEMINI_API_KEY` и (опционально) `GEMINI_BASE_URL`; ключ `GEMINI_API_KEY` обязателен только для активного провайдера `google`.
 
 ---
 
@@ -151,15 +160,96 @@ npm run start:mcp
   "mcpServers": {
     "decide-mcp": {
       "command": "node",
-      "args": ["C:/projects/decide-mcp/dist/servers/mcp.js"],
+      "args": ["C:/projects/decide-core/dist/servers/mcp.js"],
       "env": {
-        "DECIDE_PROVIDER": "polza",
-        "POLZA_API_KEY": "your_polza_api_key_here",
-        "DECIDE_DB_PATH": "C:/projects/decide-mcp/.decide-mcp/runs.sqlite",
-        "DECIDE_ALLOWED_ROOT": "C:/projects"
+        "DECIDE_PROVIDER": "google",
+        "GEMINI_API_KEY": "your_gemini_api_key_here",
+        "GEMINI_BASE_URL": "https://generativelanguage.googleapis.com",
+        "DECIDE_DEFAULT_MODEL": "gemini2",
+        "DECIDE_DB_PATH": "C:/projects/decide-core/.decide-mcp/runs.sqlite",
+        "DECIDE_ALLOWED_ROOT": "C:/projects/decide-core"
       }
     }
   }
+}
+```
+
+Для Polza AI или OpenRouter замените `DECIDE_PROVIDER`, ключ (`POLZA_API_KEY` / `OPENROUTER_API_KEY`) и при необходимости `DECIDE_DEFAULT_MODEL` (`jev` и др.).
+
+---
+
+## Мультимедиа (быстрый старт)
+
+Источник `type: "media"` принимает **изображения, аудио, видео и PDF** на провайдере `google` с моделью `gemini2` (на OpenRouter — по контракту, живой probe пока NOT RUN; на Polza — `supportsMedia: false`). Пути задаются относительно `DECIDE_ALLOWED_ROOT`; MIME определяется по magic bytes, поэтому текстовый `glob` по-прежнему не подхватывает бинарники. Полный контракт — в [contracts.md](docs/architecture/contracts.md) §2, детали провайдеров — в [providers-and-models.md](docs/architecture/providers-and-models.md).
+
+* `path` — один файл или `paths` — пачка изображений (кадров). `kind` можно не указывать, если он определяется по magic bytes.
+* `resolution`: `low` | `medium` | `high` | `ultra_high` (изображения/видео/PDF; `ultra_high` только для изображений). `fps`: только видео, `(0, 24]` (по умолчанию 1). `layers`: видео — `frames`/`audio`; PDF — `page_text`/`page_image`. `pages`: только PDF, 1-indexed диапазон `{ "start", "end" }`.
+* `scope: "per_item"`: для аудио/видео/PDF один файл = один батч. `scope: "whole"`: один медиафайл или пачка кадров + до лимита вопросов модели (у `gemini2` на Google — до 1000).
+* `dry_run: true` возвращает оценку медиа-токенов и план батчей без HTTP-вызовов. На Google видео и крупные файлы автоматически уходят через Files API и удаляются после запроса (результаты: image low ≈ 256 токенов, medium ≈ 529; видео low ≈ 64–70 ток/кадр; аудио ≈ 30–52 ток/с).
+
+**Картинка (скриншот):**
+```json
+{
+  "model": "gemini2",
+  "provider": "google",
+  "source": {
+    "type": "media",
+    "path": "artifacts/screenshot.png",
+    "kind": "image",
+    "resolution": "low"
+  },
+  "scope": "whole",
+  "rubric": {
+    "questions": {
+      "ui_ok": { "type": "bool", "instructions": "Is the UI layout clean and aligned?" },
+      "quality": { "type": "score", "instructions": "Rate visual quality.", "levels": ["poor", "ok", "good"] }
+    }
+  },
+  "dry_run": false,
+  "return_top": 5
+}
+```
+
+**Аудио (сырой WAV/MP3/Opus, без STT):**
+```json
+{
+  "model": "gemini2",
+  "provider": "google",
+  "source": {
+    "type": "media",
+    "path": "artifacts/voice-note.wav",
+    "kind": "audio"
+  },
+  "scope": "per_item",
+  "rubric": {
+    "questions": {
+      "has_speech": { "type": "bool", "instructions": "Is there clear speech in the audio?" }
+    }
+  },
+  "dry_run": false
+}
+```
+
+**Видео (кадры + аудио через Files API):**
+```json
+{
+  "model": "gemini2",
+  "provider": "google",
+  "source": {
+    "type": "media",
+    "path": "artifacts/clip.mp4",
+    "kind": "video",
+    "resolution": "low",
+    "fps": 2,
+    "layers": ["frames", "audio"]
+  },
+  "scope": "whole",
+  "rubric": {
+    "questions": {
+      "raises_cup_at_end": { "type": "bool", "instructions": "Does the person raise the cup near the end of the video?" }
+    }
+  },
+  "dry_run": false
 }
 ```
 
@@ -169,7 +259,7 @@ npm run start:mcp
 
 1. **Понять границы системы и схему БД:** `docs/architecture/system.md`
 2. **Посмотреть точные JSON-схемы и MCP-инструменты:** `docs/architecture/contracts.md`
-3. **Настроить Polza AI / OpenRouter, лимиты и батчер:** `docs/architecture/providers-and-models.md`
+3. **Настроить Google AI Studio / Polza AI / OpenRouter, лимиты и батчер:** `docs/architecture/providers-and-models.md`
 4. **Научиться писать точные рубрики и собирать воронки:** `docs/guides/ru/rubrics-and-funnels.md`
 5. **Изучить проверенные паттерны и кукбуки вендоров:** `docs/guides/ru/cookbook-use-cases.md`
 6. **Свериться с чек-листом реализации MVP:** `docs/plans/mvp-scope.md`
