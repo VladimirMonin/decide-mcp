@@ -14,11 +14,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { loadConfig } from "../core/config.js";
+import { loadConfig, type AppConfig } from "../core/config.js";
 import { DecisionEngine, EngineError, type ModelsOutput } from "../core/engine.js";
 import { QueryError } from "../core/query.js";
 import { SourceError } from "../core/sources.js";
+import { GoogleDecisionsProvider } from "../core/providers/google.js";
 import { SystemOneProvider } from "../core/providers/systemone.js";
+import type { DecisionProvider } from "../core/providers/types.js";
 import {
   FILTER_FIELDS,
   PROJECTIONS,
@@ -35,6 +37,7 @@ export const SERVER_VERSION = "0.1.0";
 const MODEL_CHEATSHEET = [
   "Выбор модели:",
   "• gemini — широкий скрининг до 1000 элементов за вызов, окно 262K, ступени score до 255;",
+  "• gemini2 — мультимодальные проверки (изображения/аудио/видео/PDF), окно 262K, до 1000 вопросов на Google; Polza пока без медиа;",
   "• ms — короткие шаги и выбор инструмента, окно 32K, мягкий лимит ~150 вопросов;",
   "• jev — код и тексты, лучшая калибровка вероятностей, окно 64K, жёстко 2–10 ступеней score;",
   "• luna — длинные истории диалогов и крупные модули, окно 1.05M.",
@@ -44,6 +47,7 @@ const RUN_DESCRIPTION = [
   "Оценивает источник decision-моделью, сохраняет все ответы в SQLite и возвращает",
   "компактную сводку и top_items (сырые данные агенту не отдаются).",
   "rubric — inline JSON-рубрика или путь к пресету внутри rubrics/.",
+  "source type=media (изображения/аудио/видео/PDF) допустим только с моделями и провайдерами, где supportsMedia=true; иначе unsupported_media_for_provider до вызова API.",
   "dry_run=true считает план батчей и токены, не вызывая API и не записывая прогон.",
   MODEL_CHEATSHEET,
 ].join(" ");
@@ -52,7 +56,7 @@ const QUERY_DESCRIPTION = [
   "Бесплатные запросы к сохранённому прогону:",
   "filter — элементы по FilterExpr с сортировкой и пагинацией;",
   "aggregate — распределения score/prob, счётчики choice и доли статусов;",
-  "inspect — полные тексты до 20 item_id с context_window;",
+  "inspect — полные тексты до 20 item_id с context_window (для медиа возвращает путь и метаданные частей, без base64);",
   "compare — сравнение двух прогонов по общим item_id и question_id.",
   "where/sort_by/limit/offset применяются только к filter; для aggregate и compare они отклоняются, а не игнорируются молча.",
 ].join(" ");
@@ -247,21 +251,39 @@ export function createDecideServer(
 }
 
 /**
- * Боевой запуск: конфиг из `.env` (или `DECIDE_ENV_FILE`), провайдер Polza/
- * OpenRouter и stdio-транспорт. `DECIDE_ENV_FILE` позволяет подставить
- * тестовый env-файл, не читая рабочий `.env`.
+ * Создаёт адаптер под активный шлюз: `google` — нативный
+ * `GoogleDecisionsProvider`, `polza`/`openrouter` — `SystemOneProvider`.
  */
-export async function main(): Promise<void> {
-  const envFile = process.env["DECIDE_ENV_FILE"];
-  const config = loadConfig(envFile === undefined ? {} : { envFile });
-
-  const provider = new SystemOneProvider({
+export function createConfiguredProvider(config: AppConfig): DecisionProvider {
+  if (config.provider.name === "google") {
+    return new GoogleDecisionsProvider({
+      apiKey: config.provider.apiKey,
+      baseUrl: config.provider.baseUrl,
+      decisionsUrl: config.provider.decisionsUrl,
+      allowedRoot: config.allowedRoot,
+      timeoutMs: config.timeoutMs,
+    });
+  }
+  return new SystemOneProvider({
     name: config.provider.name,
     apiKey: config.provider.apiKey,
     decisionsUrl: config.provider.decisionsUrl,
     catalogUrl: config.provider.catalogUrl,
     timeoutMs: config.timeoutMs,
+    allowedRoot: config.allowedRoot,
   });
+}
+
+/**
+ * Боевой запуск: конфиг из `.env` (или `DECIDE_ENV_FILE`), провайдер
+ * (Google Decisions API или Polza/OpenRouter) и stdio-транспорт.
+ * `DECIDE_ENV_FILE` позволяет подставить тестовый env-файл, не читая рабочий `.env`.
+ */
+export async function main(): Promise<void> {
+  const envFile = process.env["DECIDE_ENV_FILE"];
+  const config = loadConfig(envFile === undefined ? {} : { envFile });
+
+  const provider = createConfiguredProvider(config);
   const engine = new DecisionEngine({ config, provider });
   const server = createDecideServer({ engine });
 

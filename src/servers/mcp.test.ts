@@ -2,14 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
-import { createDecideServer, SERVER_NAME } from "./mcp.js";
+import {
+  createConfiguredProvider,
+  createDecideServer,
+  SERVER_NAME,
+} from "./mcp.js";
 import type { AppConfig } from "../core/config.js";
+import { GoogleDecisionsProvider } from "../core/providers/google.js";
+import { SystemOneProvider } from "../core/providers/systemone.js";
 import { DecisionEngine } from "../core/engine.js";
 import type {
   CatalogModelInfo,
@@ -172,6 +178,7 @@ test("tools/list отдаёт три инструмента с описания�
     const run = listed.tools.find((tool) => tool.name === "decide_run");
     assert.ok(run);
     assert.match(run.description ?? "", /gemini/);
+    assert.match(run.description ?? "", /gemini2/);
     assert.match(run.description ?? "", /luna/);
     const runProperties = (run.inputSchema as {
       properties?: Record<string, unknown>;
@@ -747,6 +754,130 @@ function jsonRpcId(line: string): number | null {
     return null;
   }
 }
+
+const PNG_BYTES = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  Buffer.from("0000000d49484452", "hex"),
+  Buffer.alloc(16, 0),
+]);
+
+test("createConfiguredProvider выбирает адаптер под активный шлюз", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "decide-mcp-provider-"));
+  const originalLog = console.log;
+  const originalError = console.error;
+  const logs: string[] = [];
+  console.log = (...parts: unknown[]) => {
+    logs.push(parts.map((part) => String(part)).join(" "));
+  };
+  console.error = (...parts: unknown[]) => {
+    logs.push(parts.map((part) => String(part)).join(" "));
+  };
+  try {
+    const base = makeConfig(root);
+    const googleConfig: AppConfig = {
+      ...base,
+      provider: {
+        ...base.provider,
+        name: "google",
+        apiKey: "google-stub-key",
+        baseUrl: "https://example.test",
+        decisionsUrl: "https://example.test/v1beta/decisions",
+        catalogUrl: "https://example.test/v1beta/models",
+      },
+      defaultModel: "gemini2",
+    };
+    const googleProvider = createConfiguredProvider(googleConfig);
+    assert.ok(googleProvider instanceof GoogleDecisionsProvider);
+    assert.equal(googleProvider.name, "google");
+    assert.deepEqual(await googleProvider.fetchCatalog(), []);
+
+    const polzaProvider = createConfiguredProvider(base);
+    assert.ok(polzaProvider instanceof SystemOneProvider);
+    assert.equal(polzaProvider.name, "polza");
+
+    const openrouterConfig: AppConfig = {
+      ...base,
+      provider: {
+        ...base.provider,
+        name: "openrouter",
+        apiKey: "openrouter-stub-key",
+        decisionsUrl: "https://openrouter.test/api/v1/systemone",
+        catalogUrl:
+          "https://openrouter.test/api/v1/models?output_modalities=decisions",
+      },
+    };
+    const openrouterProvider = createConfiguredProvider(openrouterConfig);
+    assert.ok(openrouterProvider instanceof SystemOneProvider);
+    assert.equal(openrouterProvider.name, "openrouter");
+
+    assert.equal(logs.length, 0);
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("google dry_run с медиа-источником работает через MCP-сервер", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "decide-mcp-google-media-"));
+  writeFileSync(path.join(root, "frame.png"), PNG_BYTES);
+  const base = makeConfig(root);
+  const config: AppConfig = {
+    ...base,
+    provider: {
+      ...base.provider,
+      name: "google",
+      apiKey: "google-stub-key",
+      baseUrl: "https://example.test",
+      decisionsUrl: "https://example.test/v1beta/decisions",
+      catalogUrl: "https://example.test/v1beta/models",
+    },
+    defaultModel: "gemini2",
+  };
+  const provider = new StubProvider(() => {
+    throw new Error("dry_run не должен ходить в сеть");
+  });
+  const engine = new DecisionEngine({ config, provider });
+  const server = createDecideServer({ engine });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const client = new Client({ name: "decide-mcp-test", version: "0.0.0" });
+  await client.connect(clientTransport);
+  try {
+    const response = (await client.callTool({
+      name: "decide_run",
+      arguments: {
+        source: { type: "media", path: "frame.png", resolution: "low" },
+        rubric: RUBRIC,
+        dry_run: true,
+      },
+    })) as unknown as ToolResponse;
+    assert.ok(!response.isError);
+    const result = jsonOf(response) as {
+      status: string;
+      provider: string;
+      model_alias: string;
+      model_id: string;
+      dry_run: boolean;
+      stats: { items_total: number; items_processed: number };
+      plan?: { batches: number };
+    };
+    assert.equal(result.status, "dry_run");
+    assert.equal(result.dry_run, true);
+    assert.equal(result.provider, "google");
+    assert.equal(result.model_alias, "gemini2");
+    assert.equal(result.model_id, "gemini-decision-2");
+    assert.equal(result.stats.items_total, 1);
+    assert.equal(result.stats.items_processed, 0);
+    assert.equal(result.plan?.batches, 1);
+    assert.equal(provider.calls.length, 0);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("stdio-сервер пишет в stdout только кадры JSON-RPC", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "decide-mcp-stdio-"));

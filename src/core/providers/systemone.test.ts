@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type { QuestionDef } from "../schema.js";
 import { ProviderError } from "./types.js";
 import {
@@ -510,4 +513,260 @@ test("читает каталог OpenRouter одним запросом", async
     ["google/gemini-decision-1"],
   );
   assert.equal(calls.length, 1);
+});
+
+const PNG_BYTES = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  Buffer.from("0000000d49484452", "hex"),
+  Buffer.alloc(16, 0),
+]);
+const WAV_BYTES = Buffer.concat([
+  Buffer.from("RIFF", "latin1"),
+  Buffer.from([0x24, 0x00, 0x00, 0x00]),
+  Buffer.from("WAVEfmt ", "latin1"),
+  Buffer.alloc(24, 0),
+]);
+const MP4_BYTES = Buffer.concat([
+  Buffer.from([0x00, 0x00, 0x00, 0x20]),
+  Buffer.from("ftypisom", "latin1"),
+  Buffer.from([0x00, 0x00, 0x02, 0x00]),
+  Buffer.from("isomiso2avc1mp41", "latin1"),
+  Buffer.alloc(16, 0),
+]);
+
+test("OpenRouter: медиа-части уходят верхнеуровневым массивом state", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "decide-systemone-"));
+  try {
+    writeFileSync(path.join(root, "frame.png"), PNG_BYTES);
+    writeFileSync(path.join(root, "clip.wav"), WAV_BYTES);
+    writeFileSync(path.join(root, "video.mp4"), MP4_BYTES);
+    const { fetchImpl, calls } = stubFetch([{ body: RESPONSE }]);
+
+    await createProvider({
+      name: "openrouter",
+      decisionsUrl: "https://openrouter.test/api/v1/systemone",
+      allowedRoot: root,
+      fetchImpl,
+    }).decide({
+      modelAlias: "gemini2",
+      state: [
+        { type: "text", text: "prompt" },
+        {
+          type: "image",
+          path: "frame.png",
+          mimeType: "image/png",
+          bytes: PNG_BYTES.length,
+          resolution: "low",
+          contentHash: "h-image",
+        },
+        {
+          type: "audio",
+          path: "clip.wav",
+          mimeType: "audio/wav",
+          bytes: WAV_BYTES.length,
+          contentHash: "h-audio",
+        },
+        {
+          type: "video",
+          path: "video.mp4",
+          mimeType: "video/mp4",
+          bytes: MP4_BYTES.length,
+          contentHash: "h-video",
+        },
+      ],
+      questions: { is_code: QUESTIONS.is_code },
+    });
+
+    assert.equal(calls.length, 1);
+    const body = calls[0]?.body as {
+      model?: string;
+      state?: unknown;
+      questions?: Record<string, Record<string, unknown>>;
+    };
+    assert.equal(body.model, "google/gemini-decision-2");
+    assert.ok(Array.isArray(body.state));
+    const state = body.state as unknown[];
+    assert.equal(state.length, 4);
+    assert.equal(state[0], "prompt");
+    assert.deepEqual(state[1], {
+      type: "image_url",
+      image_url: {
+        url: `data:image/png;base64,${PNG_BYTES.toString("base64")}`,
+        detail: "low",
+      },
+    });
+    assert.deepEqual(state[2], {
+      type: "input_audio",
+      input_audio: {
+        data: WAV_BYTES.toString("base64"),
+        format: "wav",
+      },
+    });
+    const audioBlock = state[2] as {
+      input_audio?: { data?: string };
+    };
+    assert.equal(
+      (audioBlock.input_audio?.data ?? "").startsWith("data:"),
+      false,
+    );
+    assert.deepEqual(state[3], {
+      type: "video_url",
+      video_url: {
+        url: `data:video/mp4;base64,${MP4_BYTES.toString("base64")}`,
+      },
+    });
+    // Вопросы маппятся как раньше (System One: true_description на верхнем уровне).
+    assert.equal(body.questions?.["is_code"]?.["type"], "noul");
+    assert.equal(
+      body.questions?.["is_code"]?.["true_description"],
+      "Есть код.",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("OpenRouter: image medium -> detail high, аудио mp3 -> format mp3", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "decide-systemone-"));
+  try {
+    writeFileSync(path.join(root, "frame.png"), PNG_BYTES);
+    writeFileSync(path.join(root, "clip.wav"), WAV_BYTES);
+    const { fetchImpl, calls } = stubFetch([{ body: RESPONSE }]);
+    await createProvider({
+      name: "openrouter",
+      decisionsUrl: "https://openrouter.test/api/v1/systemone",
+      allowedRoot: root,
+      fetchImpl,
+    }).decide({
+      modelAlias: "gemini2",
+      state: [
+        {
+          type: "image",
+          path: "frame.png",
+          mimeType: "image/png",
+          bytes: PNG_BYTES.length,
+          resolution: "medium",
+          contentHash: "h-image-2",
+        },
+        {
+          type: "audio",
+          path: "clip.wav",
+          mimeType: "audio/mpeg",
+          bytes: WAV_BYTES.length,
+          contentHash: "h-audio-2",
+        },
+      ],
+      questions: { is_code: QUESTIONS.is_code },
+    });
+    const body = calls[0]?.body as { state?: unknown[] };
+    const state = body.state ?? [];
+    assert.equal(
+      (state[0] as { image_url?: { detail?: string } }).image_url?.detail,
+      "high",
+    );
+    assert.equal(
+      (state[1] as { input_audio?: { format?: string } }).input_audio?.format,
+      "mp3",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Polza и OpenRouter gemini отклоняют медиа без сетевого вызова", async () => {
+  const { fetchImpl, calls } = stubFetch([{ body: RESPONSE }]);
+  const state = [
+    { type: "text" as const, text: "prompt" },
+    {
+      type: "image" as const,
+      path: "frame.png",
+      mimeType: "image/png",
+      bytes: PNG_BYTES.length,
+      contentHash: "h-image",
+    },
+  ];
+
+  await assert.rejects(
+    createProvider({ fetchImpl }).decide({
+      modelAlias: "gemini2",
+      state,
+      questions: { is_code: QUESTIONS.is_code },
+    }),
+    (error: unknown) =>
+      error instanceof ProviderError &&
+      error.kind === "unsupported_media_for_provider" &&
+      error.status === null &&
+      error.retryable === false,
+  );
+
+  await assert.rejects(
+    createProvider({
+      name: "openrouter",
+      decisionsUrl: "https://openrouter.test/api/v1/systemone",
+      fetchImpl,
+    }).decide({
+      modelAlias: "gemini",
+      state,
+      questions: { is_code: QUESTIONS.is_code },
+    }),
+    (error: unknown) =>
+      error instanceof ProviderError &&
+      error.kind === "unsupported_media_for_provider" &&
+      error.status === null &&
+      error.retryable === false,
+  );
+
+  assert.equal(calls.length, 0);
+});
+
+test("OpenRouter gemini2: PDF и fps/layers видео отклоняются до сети", async () => {
+  const { fetchImpl, calls } = stubFetch([{ body: RESPONSE }]);
+  const provider = createProvider({
+    name: "openrouter",
+    decisionsUrl: "https://openrouter.test/api/v1/systemone",
+    fetchImpl,
+  });
+
+  await assert.rejects(
+    provider.decide({
+      modelAlias: "gemini2",
+      state: [
+        {
+          type: "video",
+          path: "clip.mp4",
+          mimeType: "video/mp4",
+          bytes: MP4_BYTES.length,
+          fps: 2,
+          contentHash: "h-video-fps",
+        },
+      ],
+      questions: { is_code: QUESTIONS.is_code },
+    }),
+    (error: unknown) =>
+      error instanceof ProviderError &&
+      error.kind === "unsupported_media_for_provider" &&
+      /fps\/layers/.test(error.message),
+  );
+
+  await assert.rejects(
+    provider.decide({
+      modelAlias: "gemini2",
+      state: [
+        {
+          type: "pdf",
+          path: "doc.pdf",
+          mimeType: "application/pdf",
+          bytes: 10,
+          contentHash: "h-pdf",
+        },
+      ],
+      questions: { is_code: QUESTIONS.is_code },
+    }),
+    (error: unknown) =>
+      error instanceof ProviderError &&
+      error.kind === "unsupported_media_for_provider" &&
+      /PDF/.test(error.message),
+  );
+
+  assert.equal(calls.length, 0);
 });

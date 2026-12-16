@@ -11,7 +11,17 @@
  * - ключи `item_id__question_id` возвращаются дословно;
  * - `probabilities` приходят словарём и для `choice`, и для `score`.
  */
-import { isMediaPart, joinTextParts } from "../media.js";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  isMediaPart,
+  joinTextParts,
+  type AudioPart,
+  type ContentPart,
+  type ImagePart,
+  type PdfPart,
+  type VideoPart,
+} from "../media.js";
 import { getModel } from "../registry.js";
 import {
   toProviderQuestion,
@@ -50,6 +60,8 @@ export interface SystemOneProviderOptions {
   decisionsUrl: string;
   catalogUrl: string;
   timeoutMs: number;
+  /** Корень для относительных путей медиа-частей (по умолчанию process.cwd()). */
+  allowedRoot?: string;
   /** Переопределение задержек повторов (тесты). */
   retryDelaysMs?: readonly number[];
   /** Доля случайной добавки к задержке, 0..1. */
@@ -83,6 +95,34 @@ function parseJson(text: string): unknown {
   } catch {
     return null;
   }
+}
+
+/** Формат `input_audio.format` OpenRouter из MIME аудио-части. */
+function audioFormatFromMime(mimeType: string): string {
+  const normalized = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  const known: Record<string, string> = {
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/mp4": "m4a",
+    "audio/m4a": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/aac": "aac",
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "audio/ogg": "ogg",
+    "audio/opus": "opus",
+    "audio/webm": "webm",
+  };
+  const mapped = known[normalized];
+  if (mapped !== undefined) return mapped;
+  const subtype = normalized.includes("/")
+    ? (normalized.split("/")[1] ?? "")
+    : normalized;
+  const cleaned = subtype.replace(/^x-/, "").replace(/[^a-z0-9]/g, "");
+  return cleaned.length > 0 ? cleaned : "bin";
 }
 
 /**
@@ -373,6 +413,7 @@ export class SystemOneProvider implements DecisionProvider {
   private readonly decisionsUrl: string;
   private readonly catalogUrl: string;
   private readonly timeoutMs: number;
+  private readonly allowedRoot: string;
   private readonly retryDelaysMs: readonly number[];
   private readonly jitterRatio: number;
   private readonly fetchImpl: typeof fetch;
@@ -385,6 +426,7 @@ export class SystemOneProvider implements DecisionProvider {
     this.decisionsUrl = options.decisionsUrl;
     this.catalogUrl = options.catalogUrl;
     this.timeoutMs = options.timeoutMs;
+    this.allowedRoot = options.allowedRoot ?? process.cwd();
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     this.jitterRatio = options.jitterRatio ?? DEFAULT_JITTER_RATIO;
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -394,16 +436,23 @@ export class SystemOneProvider implements DecisionProvider {
 
   async decide(request: ProviderBatchRequest): Promise<ProviderBatchResponse> {
     const model = getModel(request.modelAlias, this.name);
-    if (request.state.some(isMediaPart)) {
-      throw new ProviderError(
-        "unsupported_media_for_provider",
-        `Провайдер ${this.name} (${model.modelId}) не поддерживает медиа-части в state`,
-        { status: null, retryable: false },
-      );
+    const mediaParts = request.state.filter(isMediaPart);
+    let stateValue: string | Array<string | Record<string, unknown>>;
+    if (mediaParts.length === 0) {
+      stateValue = joinTextParts(request.state);
+    } else {
+      if (this.name !== "openrouter" || !model.supportsMedia) {
+        throw new ProviderError(
+          "unsupported_media_for_provider",
+          `Провайдер ${this.name} (${model.modelId}) не поддерживает медиа-части в state`,
+          { status: null, retryable: false },
+        );
+      }
+      stateValue = await this.buildMultimodalState(request.state);
     }
     const body = {
       model: model.modelId,
-      state: joinTextParts(request.state),
+      state: stateValue,
       questions: mapQuestions(request.questions),
     };
 
@@ -488,6 +537,104 @@ export class SystemOneProvider implements DecisionProvider {
   private delayFor(index: number): number {
     const base = this.retryDelaysMs[index] ?? 0;
     return Math.round(base * (1 + this.random() * this.jitterRatio));
+  }
+
+  /**
+   * Мультимодальный `state` OpenRouter: верхнеуровневый массив блоков в
+   * исходном порядке частей (providers-and-models.md §2). PDF, Files API и
+   * Google-специфичные `fps`/`layers` не поддерживаются и отклоняются до сети.
+   */
+  private async buildMultimodalState(
+    parts: ContentPart[],
+  ): Promise<Array<string | Record<string, unknown>>> {
+    for (const part of parts) {
+      if (part.type === "pdf") {
+        throw new ProviderError(
+          "unsupported_media_for_provider",
+          "PDF через OpenRouter не проверен/не поддерживается адаптером",
+          { status: null, retryable: false },
+        );
+      }
+      if (
+        part.type === "video" &&
+        (part.fps !== undefined || part.layers !== undefined)
+      ) {
+        throw new ProviderError(
+          "unsupported_media_for_provider",
+          "OpenRouter не поддерживает fps/layers видео",
+          { status: null, retryable: false },
+        );
+      }
+    }
+
+    const state: Array<string | Record<string, unknown>> = [];
+    for (const part of parts) {
+      switch (part.type) {
+        case "text":
+          state.push(part.text);
+          break;
+        case "image": {
+          const bytes = await this.readMediaBytes(part);
+          const url = `data:${part.mimeType};base64,${bytes.toString("base64")}`;
+          const detail = part.resolution === "low" ? "low" : "high";
+          state.push({
+            type: "image_url",
+            image_url: { url, detail },
+          });
+          break;
+        }
+        case "audio": {
+          const bytes = await this.readMediaBytes(part);
+          state.push({
+            type: "input_audio",
+            input_audio: {
+              data: bytes.toString("base64"),
+              format: audioFormatFromMime(part.mimeType),
+            },
+          });
+          break;
+        }
+        case "video": {
+          const bytes = await this.readMediaBytes(part);
+          state.push({
+            type: "video_url",
+            video_url: {
+              url: `data:${part.mimeType};base64,${bytes.toString("base64")}`,
+            },
+          });
+          break;
+        }
+        case "pdf":
+          // Отсечено выше; ветка нужна для исчерпывающего switch.
+          throw new ProviderError(
+            "unsupported_media_for_provider",
+            "PDF через OpenRouter не проверен/не поддерживается адаптером",
+            { status: null, retryable: false },
+          );
+      }
+    }
+    return state;
+  }
+
+  private resolveMediaPath(part: ImagePart | AudioPart | VideoPart | PdfPart): string {
+    return path.isAbsolute(part.path)
+      ? part.path
+      : path.resolve(this.allowedRoot, part.path);
+  }
+
+  private async readMediaBytes(
+    part: ImagePart | AudioPart | VideoPart | PdfPart,
+  ): Promise<Buffer> {
+    const absolute = this.resolveMediaPath(part);
+    try {
+      return await readFile(absolute);
+    } catch {
+      throw new ProviderError(
+        "provider_error",
+        `Не удалось прочитать медиа-файл ${part.type}: ${path.basename(absolute)}`,
+        { status: null, retryable: false },
+      );
+    }
   }
 
   private async post(
