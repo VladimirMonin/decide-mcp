@@ -1,0 +1,58 @@
+{
+  "answers": {
+    "is_new_year_greeting": {
+      "confidence": 0.9866364808252441,
+      "noul": 0.9866364808252441,
+      "type": "noul"
+    },
+    "speech_fluency": {
+      "confidence": 0.6749707903163804,
+      "score": 2.022175949152927,
+      "probabilities": {
+        "1": 0.17139246786461731,
+        "2": 0.5514411709304027,
+        "3": 0.24930037980916822,
+        "0": 0.027865981395811906
+      },
+      "legend": {
+        "0": "Сильные запинки и паузы",
+        "1": "Заметные заминки, но речь понятна",
+        "2": "Небольшие заминки",
+        "3": "Идеально ровная речь без заминок"
+      },
+      "type": "score"
+    },
+    "speaker_mood": {
+      "confidence": 0.7476095732161102,
+      "choice": "warm_friendly",
+      "probabilities": {
+        "other": 0.06351644998546108,
+        "angry": 0.0220408559436805,
+        "formal_neutral": 0.14072965233203924,
+        "warm_friendly": 0.7476095732161102,
+        "sad": 0.026103468522708968
+      },
+      "type": "choice"
+    },
+    "has_background_music": {
+      "confidence": 0.9686217708653664,
+      "noul": 0.03137822913463378,
+      "type": "noul"
+    }
+  },
+  "usage": {
+    "total_tokens": 1001,
+    "total_input_tokens": 1001,
+    "input_tokens_by_modality": [
+      {
+        "modality": "text",
+        "tokens": 361
+      },
+      {
+        "modality": "audio",
+        "tokens": 640
+      }
+    ],
+    "total_output_tokens": 0
+  }
+}

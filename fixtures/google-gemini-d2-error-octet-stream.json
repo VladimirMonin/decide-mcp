@@ -1,0 +1,6 @@
+{
+  "error": {
+    "message": "Unsupported mime_type 'application/octet-stream' in image content. Only image/* MIME types are supported.",
+    "code": "invalid_request"
+  }
+}

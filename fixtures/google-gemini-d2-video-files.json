@@ -1,0 +1,48 @@
+{
+  "answers": {
+    "audio_matches_video": {
+      "confidence": 0.9758122498125167,
+      "noul": 0.9758122498125167,
+      "type": "noul"
+    },
+    "raises_cup_at_end": {
+      "confidence": 0.9679775473298957,
+      "noul": 0.9679775473298957,
+      "type": "noul"
+    },
+    "video_quality": {
+      "confidence": 0.7523461253132734,
+      "score": 1.103924060449434,
+      "probabilities": {
+        "2": 0.13818799487627104,
+        "0": 0.03426393442683691,
+        "1": 0.8275480706968921
+      },
+      "legend": {
+        "1": "Нормально для кружка/соцсетей",
+        "2": "Студийный свет и картинка",
+        "0": "Брак/темно/нечитаемо"
+      },
+      "type": "score"
+    }
+  },
+  "usage": {
+    "total_tokens": 4137,
+    "total_input_tokens": 4137,
+    "input_tokens_by_modality": [
+      {
+        "modality": "text",
+        "tokens": 356
+      },
+      {
+        "modality": "image",
+        "tokens": 2688
+      },
+      {
+        "modality": "audio",
+        "tokens": 1093
+      }
+    ],
+    "total_output_tokens": 0
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "answers": {
+    "has_text_on_cup": {
+      "confidence": 0.9736934502939346,
+      "noul": 0.9736934502939346,
+      "type": "noul"
+    },
+    "is_hat_red": {
+      "confidence": 0.988700662167616,
+      "noul": 0.011299337832384109,
+      "type": "noul"
+    },
+    "has_coffee_cup": {
+      "confidence": 0.9848202204753342,
+      "noul": 0.9848202204753342,
+      "type": "noul"
+    },
+    "hat_color": {
+      "confidence": 0.9843685184324495,
+      "choice": "blue",
+      "probabilities": {
+        "green": 0.001541592340783249,
+        "other": 0.011715145652590317,
+        "blue": 0.9843685184324495,
+        "red": 0.002374743574176772
+      },
+      "type": "choice"
+    }
+  },
+  "usage": {
+    "total_tokens": 509,
+    "total_input_tokens": 509,
+    "input_tokens_by_modality": [
+      {
+        "modality": "text",
+        "tokens": 253
+      },
+      {
+        "modality": "image",
+        "tokens": 256
+      }
+    ],
+    "total_output_tokens": 0
+  }
+}

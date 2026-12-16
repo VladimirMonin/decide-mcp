@@ -1,0 +1,674 @@
+{
+  "provider": "google",
+  "model": "gemini-decision-2",
+  "sdk": {
+    "package": "google-genai",
+    "version": "3.9.0",
+    "api_version": "v1beta"
+  },
+  "endpoint_requested": "https://generativelanguage.googleapis.com/v1beta/decisions",
+  "pricing_usd_per_1m": {
+    "input": 0.1,
+    "output": 0.0
+  },
+  "note_cost": "Native Decisions API returned usage tokens but no cost field; estimated cost uses published $0.10/1M input, $0 output.",
+  "updated_at": "2026-12-16T14:46:43Z",
+  "probes": {
+    "text": {
+      "status": 200,
+      "ok": true,
+      "latency_ms": 1108.6,
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/decisions",
+      "raw_file": "google-gemini-d2-text.json",
+      "response_model": null,
+      "response_fields": [
+        "answers",
+        "usage"
+      ],
+      "usage": {
+        "total_tokens": 274,
+        "total_input_tokens": 274,
+        "input_tokens_by_modality": [
+          {
+            "modality": "text",
+            "tokens": 274
+          }
+        ],
+        "total_output_tokens": 0
+      },
+      "sdk_parsed": true,
+      "sdk_parse_error": null,
+      "request": {
+        "input_kind": "plain_text_string",
+        "input_chars": 32,
+        "question_ids": [
+          "animal",
+          "clarity",
+          "has_cat",
+          "has_dog"
+        ]
+      },
+      "answers": {
+        "has_cat": {
+          "confidence": 0.988856669793306,
+          "noul": 0.988856669793306,
+          "type": "noul"
+        },
+        "animal": {
+          "confidence": 0.9962848311754825,
+          "choice": "cat",
+          "probabilities": {
+            "other": 0.0012459325941835838,
+            "cat": 0.9962848311754825,
+            "bird": 0.0013119922273183361,
+            "dog": 0.001157244003015688
+          },
+          "type": "choice"
+        },
+        "has_dog": {
+          "confidence": 0.9905684701087222,
+          "noul": 0.009431529891277782,
+          "type": "noul"
+        },
+        "clarity": {
+          "confidence": 0.8998574146838506,
+          "score": 1.9475055519653852,
+          "probabilities": {
+            "0": 0.006334226006137324,
+            "1": 0.039825996022340326,
+            "2": 0.9538397779715224
+          },
+          "legend": {
+            "1": "Somewhat clear",
+            "0": "Hard to understand",
+            "2": "Completely clear"
+          },
+          "type": "score"
+        }
+      },
+      "observations": {
+        "has_cat": {
+          "type": "noul",
+          "noul": 0.988856669793306,
+          "noul_in_0_1": true,
+          "confidence": 0.988856669793306
+        },
+        "animal": {
+          "type": "choice",
+          "choice": "cat",
+          "probabilities": {
+            "other": 0.0012459325941835838,
+            "cat": 0.9962848311754825,
+            "bird": 0.0013119922273183361,
+            "dog": 0.001157244003015688
+          },
+          "confidence": 0.9962848311754825,
+          "probability_sum": 1.0
+        },
+        "has_dog": {
+          "type": "noul",
+          "noul": 0.009431529891277782,
+          "noul_in_0_1": true,
+          "confidence": 0.9905684701087222
+        },
+        "clarity": {
+          "type": "score",
+          "score": 1.9475055519653852,
+          "probabilities": {
+            "0": 0.006334226006137324,
+            "1": 0.039825996022340326,
+            "2": 0.9538397779715224
+          },
+          "legend": {
+            "1": "Somewhat clear",
+            "0": "Hard to understand",
+            "2": "Completely clear"
+          },
+          "confidence": 0.8998574146838506,
+          "max_probability": 0.9538397779715224,
+          "confidence_equals_max_probability": false
+        }
+      },
+      "prompt_feedback": null
+    },
+    "image_low": {
+      "status": 200,
+      "ok": true,
+      "latency_ms": 1672.8,
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/decisions",
+      "raw_file": "google-gemini-d2-image-low.json",
+      "response_model": null,
+      "response_fields": [
+        "answers",
+        "usage"
+      ],
+      "usage": {
+        "total_tokens": 509,
+        "total_input_tokens": 509,
+        "input_tokens_by_modality": [
+          {
+            "modality": "text",
+            "tokens": 253
+          },
+          {
+            "modality": "image",
+            "tokens": 256
+          }
+        ],
+        "total_output_tokens": 0
+      },
+      "sdk_parsed": true,
+      "sdk_parse_error": null,
+      "request": {
+        "input_blocks": [
+          {
+            "type": "text",
+            "sample": "attached image"
+          },
+          {
+            "type": "image",
+            "mime_type": "image/png",
+            "resolution": "low",
+            "data_encoding": "inline_base64",
+            "data_bytes": 80480
+          }
+        ],
+        "question_ids": [
+          "has_coffee_cup",
+          "has_text_on_cup",
+          "hat_color",
+          "is_hat_red"
+        ]
+      },
+      "answers": {
+        "has_text_on_cup": {
+          "confidence": 0.9736934502939346,
+          "noul": 0.9736934502939346,
+          "type": "noul"
+        },
+        "is_hat_red": {
+          "confidence": 0.988700662167616,
+          "noul": 0.011299337832384109,
+          "type": "noul"
+        },
+        "has_coffee_cup": {
+          "confidence": 0.9848202204753342,
+          "noul": 0.9848202204753342,
+          "type": "noul"
+        },
+        "hat_color": {
+          "confidence": 0.9843685184324495,
+          "choice": "blue",
+          "probabilities": {
+            "green": 0.001541592340783249,
+            "other": 0.011715145652590317,
+            "blue": 0.9843685184324495,
+            "red": 0.002374743574176772
+          },
+          "type": "choice"
+        }
+      },
+      "observations": {
+        "has_text_on_cup": {
+          "type": "noul",
+          "noul": 0.9736934502939346,
+          "noul_in_0_1": true,
+          "confidence": 0.9736934502939346
+        },
+        "is_hat_red": {
+          "type": "noul",
+          "noul": 0.011299337832384109,
+          "noul_in_0_1": true,
+          "confidence": 0.988700662167616
+        },
+        "has_coffee_cup": {
+          "type": "noul",
+          "noul": 0.9848202204753342,
+          "noul_in_0_1": true,
+          "confidence": 0.9848202204753342
+        },
+        "hat_color": {
+          "type": "choice",
+          "choice": "blue",
+          "probabilities": {
+            "green": 0.001541592340783249,
+            "other": 0.011715145652590317,
+            "blue": 0.9843685184324495,
+            "red": 0.002374743574176772
+          },
+          "confidence": 0.9843685184324495,
+          "probability_sum": 0.9999999999999999
+        }
+      },
+      "prompt_feedback": null
+    },
+    "image_medium": {
+      "status": 200,
+      "ok": true,
+      "latency_ms": 604.0,
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/decisions",
+      "raw_file": "google-gemini-d2-image-medium.json",
+      "response_model": null,
+      "response_fields": [
+        "answers",
+        "usage"
+      ],
+      "usage": {
+        "total_tokens": 782,
+        "total_input_tokens": 782,
+        "input_tokens_by_modality": [
+          {
+            "modality": "text",
+            "tokens": 253
+          },
+          {
+            "modality": "image",
+            "tokens": 529
+          }
+        ],
+        "total_output_tokens": 0
+      },
+      "sdk_parsed": true,
+      "sdk_parse_error": null,
+      "request": {
+        "input_blocks": [
+          {
+            "type": "text",
+            "sample": "attached image"
+          },
+          {
+            "type": "image",
+            "mime_type": "image/png",
+            "resolution": "medium",
+            "data_encoding": "inline_base64",
+            "data_bytes": 80480
+          }
+        ],
+        "question_ids": [
+          "has_coffee_cup",
+          "has_text_on_cup",
+          "hat_color",
+          "is_hat_red"
+        ]
+      },
+      "answers": {
+        "has_coffee_cup": {
+          "confidence": 0.9867227141317062,
+          "noul": 0.9867227141317062,
+          "type": "noul"
+        },
+        "hat_color": {
+          "confidence": 0.9855000347474616,
+          "choice": "blue",
+          "probabilities": {
+            "other": 0.010838609253155076,
+            "red": 0.0018168841372128107,
+            "blue": 0.9855000347474616,
+            "green": 0.0018444718621703415
+          },
+          "type": "choice"
+        },
+        "has_text_on_cup": {
+          "confidence": 0.986215968911669,
+          "noul": 0.986215968911669,
+          "type": "noul"
+        },
+        "is_hat_red": {
+          "confidence": 0.9926512386189187,
+          "noul": 0.007348761381081384,
+          "type": "noul"
+        }
+      },
+      "observations": {
+        "has_coffee_cup": {
+          "type": "noul",
+          "noul": 0.9867227141317062,
+          "noul_in_0_1": true,
+          "confidence": 0.9867227141317062
+        },
+        "hat_color": {
+          "type": "choice",
+          "choice": "blue",
+          "probabilities": {
+            "other": 0.010838609253155076,
+            "red": 0.0018168841372128107,
+            "blue": 0.9855000347474616,
+            "green": 0.0018444718621703415
+          },
+          "confidence": 0.9855000347474616,
+          "probability_sum": 0.9999999999999999
+        },
+        "has_text_on_cup": {
+          "type": "noul",
+          "noul": 0.986215968911669,
+          "noul_in_0_1": true,
+          "confidence": 0.986215968911669
+        },
+        "is_hat_red": {
+          "type": "noul",
+          "noul": 0.007348761381081384,
+          "noul_in_0_1": true,
+          "confidence": 0.9926512386189187
+        }
+      },
+      "prompt_feedback": null
+    },
+    "audio": {
+      "status": 200,
+      "ok": true,
+      "latency_ms": 1084.0,
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/decisions",
+      "raw_file": "google-gemini-d2-audio.json",
+      "response_model": null,
+      "response_fields": [
+        "answers",
+        "usage"
+      ],
+      "usage": {
+        "total_tokens": 1001,
+        "total_input_tokens": 1001,
+        "input_tokens_by_modality": [
+          {
+            "modality": "text",
+            "tokens": 361
+          },
+          {
+            "modality": "audio",
+            "tokens": 640
+          }
+        ],
+        "total_output_tokens": 0
+      },
+      "sdk_parsed": true,
+      "sdk_parse_error": null,
+      "request": {
+        "input_blocks": [
+          {
+            "type": "text",
+            "sample": "attached audio"
+          },
+          {
+            "type": "audio",
+            "mime_type": "audio/wav",
+            "data_encoding": "inline_base64",
+            "data_bytes": 676238
+          }
+        ],
+        "question_ids": [
+          "has_background_music",
+          "is_new_year_greeting",
+          "speaker_mood",
+          "speech_fluency"
+        ]
+      },
+      "answers": {
+        "is_new_year_greeting": {
+          "confidence": 0.9866364808252441,
+          "noul": 0.9866364808252441,
+          "type": "noul"
+        },
+        "speech_fluency": {
+          "confidence": 0.6749707903163804,
+          "score": 2.022175949152927,
+          "probabilities": {
+            "1": 0.17139246786461731,
+            "2": 0.5514411709304027,
+            "3": 0.24930037980916822,
+            "0": 0.027865981395811906
+          },
+          "legend": {
+            "0": "Сильные запинки и паузы",
+            "1": "Заметные заминки, но речь понятна",
+            "2": "Небольшие заминки",
+            "3": "Идеально ровная речь без заминок"
+          },
+          "type": "score"
+        },
+        "speaker_mood": {
+          "confidence": 0.7476095732161102,
+          "choice": "warm_friendly",
+          "probabilities": {
+            "other": 0.06351644998546108,
+            "angry": 0.0220408559436805,
+            "formal_neutral": 0.14072965233203924,
+            "warm_friendly": 0.7476095732161102,
+            "sad": 0.026103468522708968
+          },
+          "type": "choice"
+        },
+        "has_background_music": {
+          "confidence": 0.9686217708653664,
+          "noul": 0.03137822913463378,
+          "type": "noul"
+        }
+      },
+      "observations": {
+        "is_new_year_greeting": {
+          "type": "noul",
+          "noul": 0.9866364808252441,
+          "noul_in_0_1": true,
+          "confidence": 0.9866364808252441
+        },
+        "speech_fluency": {
+          "type": "score",
+          "score": 2.022175949152927,
+          "probabilities": {
+            "1": 0.17139246786461731,
+            "2": 0.5514411709304027,
+            "3": 0.24930037980916822,
+            "0": 0.027865981395811906
+          },
+          "legend": {
+            "0": "Сильные запинки и паузы",
+            "1": "Заметные заминки, но речь понятна",
+            "2": "Небольшие заминки",
+            "3": "Идеально ровная речь без заминок"
+          },
+          "confidence": 0.6749707903163804,
+          "max_probability": 0.5514411709304027,
+          "confidence_equals_max_probability": false
+        },
+        "speaker_mood": {
+          "type": "choice",
+          "choice": "warm_friendly",
+          "probabilities": {
+            "other": 0.06351644998546108,
+            "angry": 0.0220408559436805,
+            "formal_neutral": 0.14072965233203924,
+            "warm_friendly": 0.7476095732161102,
+            "sad": 0.026103468522708968
+          },
+          "confidence": 0.7476095732161102,
+          "probability_sum": 1.0
+        },
+        "has_background_music": {
+          "type": "noul",
+          "noul": 0.03137822913463378,
+          "noul_in_0_1": true,
+          "confidence": 0.9686217708653664
+        }
+      },
+      "prompt_feedback": null
+    },
+    "video": {
+      "status": 200,
+      "ok": true,
+      "latency_ms": 1178.8,
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/decisions",
+      "raw_file": "google-gemini-d2-video-files.json",
+      "response_model": null,
+      "response_fields": [
+        "answers",
+        "usage"
+      ],
+      "usage": {
+        "total_tokens": 4137,
+        "total_input_tokens": 4137,
+        "input_tokens_by_modality": [
+          {
+            "modality": "text",
+            "tokens": 356
+          },
+          {
+            "modality": "image",
+            "tokens": 2688
+          },
+          {
+            "modality": "audio",
+            "tokens": 1093
+          }
+        ],
+        "total_output_tokens": 0
+      },
+      "sdk_parsed": true,
+      "sdk_parse_error": null,
+      "request": {
+        "input_blocks": [
+          {
+            "type": "text",
+            "sample": "attached video"
+          },
+          {
+            "type": "video",
+            "uri": "<redacted Files API uri>",
+            "mime_type": "video/mp4",
+            "resolution": "low",
+            "processing": {
+              "type": "static",
+              "content_layers": [
+                "frames",
+                "audio"
+              ],
+              "fps": 2
+            }
+          }
+        ],
+        "question_ids": [
+          "audio_matches_video",
+          "raises_cup_at_end",
+          "video_quality"
+        ]
+      },
+      "answers": {
+        "audio_matches_video": {
+          "confidence": 0.9758122498125167,
+          "noul": 0.9758122498125167,
+          "type": "noul"
+        },
+        "raises_cup_at_end": {
+          "confidence": 0.9679775473298957,
+          "noul": 0.9679775473298957,
+          "type": "noul"
+        },
+        "video_quality": {
+          "confidence": 0.7523461253132734,
+          "score": 1.103924060449434,
+          "probabilities": {
+            "2": 0.13818799487627104,
+            "0": 0.03426393442683691,
+            "1": 0.8275480706968921
+          },
+          "legend": {
+            "1": "Нормально для кружка/соцсетей",
+            "2": "Студийный свет и картинка",
+            "0": "Брак/темно/нечитаемо"
+          },
+          "type": "score"
+        }
+      },
+      "observations": {
+        "audio_matches_video": {
+          "type": "noul",
+          "noul": 0.9758122498125167,
+          "noul_in_0_1": true,
+          "confidence": 0.9758122498125167
+        },
+        "raises_cup_at_end": {
+          "type": "noul",
+          "noul": 0.9679775473298957,
+          "noul_in_0_1": true,
+          "confidence": 0.9679775473298957
+        },
+        "video_quality": {
+          "type": "score",
+          "score": 1.103924060449434,
+          "probabilities": {
+            "2": 0.13818799487627104,
+            "0": 0.03426393442683691,
+            "1": 0.8275480706968921
+          },
+          "legend": {
+            "1": "Нормально для кружка/соцсетей",
+            "2": "Студийный свет и картинка",
+            "0": "Брак/темно/нечитаемо"
+          },
+          "confidence": 0.7523461253132734,
+          "max_probability": 0.8275480706968921,
+          "confidence_equals_max_probability": false
+        }
+      },
+      "prompt_feedback": null
+    },
+    "error_octet_stream": {
+      "status": 400,
+      "ok": false,
+      "latency_ms": 174.7,
+      "endpoint": "https://generativelanguage.googleapis.com/v1beta/decisions",
+      "raw_file": "google-gemini-d2-error-octet-stream.json",
+      "error_type": "BadRequestError",
+      "error": {
+        "error": {
+          "message": "Unsupported mime_type 'application/octet-stream' in image content. Only image/* MIME types are supported.",
+          "code": "invalid_request"
+        }
+      },
+      "request": {
+        "input_blocks": [
+          {
+            "type": "text",
+            "sample": "attached image"
+          },
+          {
+            "type": "image",
+            "mime_type": "application/octet-stream",
+            "resolution": "low",
+            "data_encoding": "inline_base64",
+            "data_bytes": 80480
+          }
+        ],
+        "question_ids": [
+          "is_hat_red"
+        ],
+        "expected": "HTTP 4xx error for wrong MIME type"
+      },
+      "usage": null,
+      "response_model": null,
+      "response_fields": [],
+      "answers": null,
+      "observations": {}
+    }
+  },
+  "totals": {
+    "total_input_tokens": 6703,
+    "total_output_tokens": 0,
+    "estimated_cost_usd": 0.0006703
+  },
+  "files_api": {
+    "upload_attempted": true,
+    "upload_latency_ms": 2822.8,
+    "uploaded": true,
+    "state": "ACTIVE",
+    "mime_type": "video/mp4",
+    "size_bytes": 544983,
+    "has_uri": true,
+    "delete_ok": true,
+    "delete_latency_ms": 1349.7,
+    "delete_verified_gone": true,
+    "delete_verify_error_type": "ClientError",
+    "delete_verify_method": "files.get after delete -> ClientError 403 PERMISSION_DENIED (or it may not exist); files.list after probe -> 0 files, 0 display_name matches",
+    "files_list_after_delete": {
+      "total_files": 0,
+      "probe_video_matches": 0
+    }
+  }
+}

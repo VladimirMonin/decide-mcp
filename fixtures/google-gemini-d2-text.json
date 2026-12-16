@@ -1,0 +1,51 @@
+{
+  "answers": {
+    "has_cat": {
+      "confidence": 0.988856669793306,
+      "noul": 0.988856669793306,
+      "type": "noul"
+    },
+    "animal": {
+      "confidence": 0.9962848311754825,
+      "choice": "cat",
+      "probabilities": {
+        "other": 0.0012459325941835838,
+        "cat": 0.9962848311754825,
+        "bird": 0.0013119922273183361,
+        "dog": 0.001157244003015688
+      },
+      "type": "choice"
+    },
+    "has_dog": {
+      "confidence": 0.9905684701087222,
+      "noul": 0.009431529891277782,
+      "type": "noul"
+    },
+    "clarity": {
+      "confidence": 0.8998574146838506,
+      "score": 1.9475055519653852,
+      "probabilities": {
+        "0": 0.006334226006137324,
+        "1": 0.039825996022340326,
+        "2": 0.9538397779715224
+      },
+      "legend": {
+        "1": "Somewhat clear",
+        "0": "Hard to understand",
+        "2": "Completely clear"
+      },
+      "type": "score"
+    }
+  },
+  "usage": {
+    "total_tokens": 274,
+    "total_input_tokens": 274,
+    "input_tokens_by_modality": [
+      {
+        "modality": "text",
+        "tokens": 274
+      }
+    ],
+    "total_output_tokens": 0
+  }
+}
