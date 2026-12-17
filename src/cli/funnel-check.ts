@@ -17,7 +17,11 @@ import { loadConfig, projectRoot, type AppConfig } from "../core/config.js";
 import { DecisionEngine, type RunDecisionOutput } from "../core/engine.js";
 import { SystemOneProvider } from "../core/providers/systemone.js";
 import { RunStore } from "../core/store.js";
-import { readSource } from "../core/sources.js";
+import {
+  countEpisodeMarkers,
+  hasTargetItemMarker,
+  readSource,
+} from "../core/sources.js";
 import type {
   CatalogModelInfo,
   DecisionProvider,
@@ -821,8 +825,8 @@ async function main(): Promise<void> {
       inspectMarkers = inspect.result.items.map((item) => ({
         itemId: item.itemId,
         target: item.target,
-        markers: (item.content ?? "").split("--- ").length - 1,
-        hasTargetMarker: (item.content ?? "").includes("[target]"),
+        markers: countEpisodeMarkers(item.content ?? ""),
+        hasTargetMarker: hasTargetItemMarker(item.content ?? ""),
         truncated: item.content === null,
       }));
     }

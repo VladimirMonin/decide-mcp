@@ -521,9 +521,12 @@ test("from_run второго этапа берёт цели из прошлог
       assert.equal(secondRun.stats.items_processed, 1);
       assert.equal(secondRun.top_items[0]?.item_id, "item_bad");
       const secondState = joinTextParts(provider.calls[1]?.state ?? []);
-      assert.match(secondState, /--- item_a \(seq 0\) ---/);
-      assert.match(secondState, /--- item_bad \(seq 1\) \[target\] ---/);
-      assert.match(secondState, /--- item_c \(seq 2\) ---/);
+      assert.match(secondState, /--- CONTEXT BEFORE \[item_a\] ---/);
+      assert.match(
+        secondState,
+        /=== TARGET ITEM \[item_bad\] \(EVALUATE THIS ITEM\) ===/,
+      );
+      assert.match(secondState, /--- CONTEXT AFTER \[item_c\] ---/);
     } finally {
       engine.close();
     }
@@ -1120,6 +1123,92 @@ test("queryRun inspect для медиа: parts с путями без base64, c
       assert.equal(serialized.includes("base64"), false);
       assert.equal(serialized.includes(PNG_BYTES.toString("base64")), false);
       assert.equal(serialized.includes(PNG_BYTES.toString("latin1")), false);
+    } finally {
+      engine.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dry_run: files сообщает о пропущенных, glob — о BASE_IGNORE, счётчики сходятся", async () => {
+  const root = makeRoot();
+  writeMediaFile(root, "build/build.py", Buffer.from("print('ok')"));
+  writeMediaFile(root, "src/a.ts", Buffer.from("export const a = 1;"));
+  writeMediaFile(root, "bin.dat", Buffer.from([0, 1, 2]));
+  try {
+    const config = makeConfig(root);
+    const engine = makeEngine(config);
+    try {
+      const filesDry = await engine.runDecision({
+        source: {
+          type: "files",
+          paths: ["build/build.py", "bin.dat", "missing.ts"],
+        },
+        rubric: RUBRIC,
+        dry_run: true,
+      });
+      assert.equal(filesDry.status, "dry_run");
+      assert.equal(filesDry.stats.items_total, 3);
+      assert.equal(filesDry.stats.items_skipped, 2);
+      assert.equal(filesDry.plan?.items_skipped, 2);
+      assert.equal(filesDry.warnings.length, 2);
+      assert.ok(filesDry.warnings.some((warning) => /bin\.dat/.test(warning)));
+      assert.ok(filesDry.warnings.some((warning) => /missing\.ts/.test(warning)));
+
+      const globDry = await engine.runDecision({
+        source: { type: "glob", pattern: "build/**" },
+        rubric: RUBRIC,
+        dry_run: true,
+      });
+      assert.equal(globDry.status, "dry_run");
+      assert.equal(globDry.stats.items_total, 0);
+      assert.ok(
+        globDry.warnings.some(
+          (warning) => warning.includes("BASE_IGNORE") && warning.includes("build"),
+        ),
+      );
+    } finally {
+      engine.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("queryRun filter compact через движок возвращает плоские values", async () => {
+  const root = makeRoot();
+  try {
+    const config = makeConfig(root);
+    const provider = new StubProvider((request) => okayResponse(request));
+    const engine = makeEngine(config, provider);
+    try {
+      const run = await engine.runDecision({
+        source: {
+          type: "text",
+          items: [
+            { id: "a", content: "function add() {}" },
+            { id: "b", content: "обычный текст" },
+          ],
+        },
+        rubric: RUBRIC,
+      });
+      const compact = await engine.queryRun({
+        action: "filter",
+        run_id: run.run_id ?? "",
+        compact: true,
+        questions: ["quality"],
+        limit: 1,
+      });
+      assert.equal(compact.action, "filter");
+      if (compact.action !== "filter" || !("returned" in compact.result)) return;
+      assert.equal(compact.result.total, 2);
+      assert.equal(compact.result.returned, 1);
+      assert.deepEqual(compact.result.items[0], {
+        item_id: "a",
+        status: "ok",
+        values: { quality: 1.5 },
+      });
     } finally {
       engine.close();
     }

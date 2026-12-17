@@ -585,3 +585,72 @@ test("compare считает расхождение, совпадения и к�
     store.close();
   }
 });
+
+test("filter compact: total до limit, returned и плоские values с фильтром questions", () => {
+  const { store, runId } = seed();
+  try {
+    const compact = filterRun(store, {
+      runId,
+      sortBy: { questionId: "q_score", field: "score", order: "desc" },
+      limit: 2,
+      compact: true,
+      questions: ["q_score", "q_lang"],
+    });
+    assert.equal(compact.total, 5);
+    assert.equal(compact.returned, 2);
+    assert.equal(compact.items.length, 2);
+    assert.deepEqual(Object.keys(compact.items[0] ?? {}).sort(), [
+      "item_id",
+      "status",
+      "values",
+    ]);
+    assert.deepEqual(compact.items[0], {
+      item_id: "i3",
+      status: "ok",
+      values: { q_score: 2.6, q_lang: "js" },
+    });
+    assert.equal("preview" in (compact.items[0] ?? {}), false);
+    assert.equal("answers" in (compact.items[0] ?? {}), false);
+
+    // bool -> prob, score -> score, choice -> choice; у safety_blocked значение null.
+    const withBlocked = filterRun(store, {
+      runId,
+      limit: 10,
+      compact: true,
+      questions: ["q_code", "q_score"],
+    });
+    assert.equal(withBlocked.total, 5);
+    assert.equal(withBlocked.returned, 5);
+    assert.equal(withBlocked.items[0]?.values["q_code"], 0.9);
+    const blocked = withBlocked.items.find((item) => item.item_id === "i5");
+    assert.deepEqual(blocked, {
+      item_id: "i5",
+      status: "safety_blocked",
+      values: { q_score: null },
+    });
+
+    // Без compact старый формат сохраняется, но questions фильтрует карту answers.
+    const standard = filterRun(store, {
+      runId,
+      limit: 1,
+      sortBy: { questionId: "q_score", field: "score", order: "desc" },
+      questions: ["q_score"],
+    });
+    assert.equal(standard.items[0]?.itemId, "i3");
+    assert.equal(standard.items[0]?.preview, "третий");
+    assert.deepEqual(Object.keys(standard.items[0]?.answers ?? {}), ["q_score"]);
+    assert.equal(standard.items[0]?.answers["q_score"]?.probabilities?.length, 3);
+
+    assert.throws(
+      () =>
+        filterRun(store, {
+          runId,
+          compact: true,
+          questions: ["bad question!"],
+        }),
+      (error: unknown) => error instanceof QueryError && error.code === "invalid_query",
+    );
+  } finally {
+    store.close();
+  }
+});

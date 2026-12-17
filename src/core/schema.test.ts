@@ -586,3 +586,35 @@ test("media отклоняет неверные pages и комбинации н
     }).success,
   );
 });
+
+test("принимает files, jsonl_format и glob include_default_ignored", () => {
+  const files = sourceSchema.safeParse({
+    type: "files",
+    paths: ["build/build.py", "build/install.iss"],
+  });
+  assert.ok(files.success);
+  assert.equal(files.data.type, "files");
+  assert.ok(!sourceSchema.safeParse({ type: "files", paths: [] }).success);
+
+  const pi = sourceSchema.safeParse({
+    type: "jsonl",
+    path: "sessions/a.jsonl",
+    jsonl_format: "pi_session_v3",
+  });
+  assert.ok(pi.success);
+  assert.equal(pi.data.type === "jsonl" && pi.data.jsonl_format, "pi_session_v3");
+  assert.ok(
+    !sourceSchema.safeParse({
+      type: "jsonl",
+      path: "sessions/a.jsonl",
+      jsonl_format: "unknown",
+    }).success,
+  );
+
+  const glob = sourceSchema.safeParse({
+    type: "glob",
+    pattern: "build/**",
+    include_default_ignored: true,
+  });
+  assert.ok(glob.success);
+});

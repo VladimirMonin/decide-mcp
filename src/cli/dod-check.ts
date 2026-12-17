@@ -16,6 +16,8 @@ import { DecisionEngine, type RunDecisionOutput } from "../core/engine.js";
 import { joinTextParts } from "../core/media.js";
 import { SystemOneProvider } from "../core/providers/systemone.js";
 import {
+  countEpisodeMarkers,
+  hasTargetItemMarker,
   readSource,
   SourceError,
 } from "../core/sources.js";
@@ -475,8 +477,8 @@ async function main(): Promise<void> {
   const inspectMarkers = inspect.result.items.map((item) => ({
     itemId: item.itemId,
     target: item.target,
-    markers: (item.content ?? "").split("--- ").length - 1,
-    hasTargetMarker: (item.content ?? "").includes("[target]"),
+    markers: countEpisodeMarkers(item.content ?? ""),
+    hasTargetMarker: hasTargetItemMarker(item.content ?? ""),
     truncated: item.content === null,
   }));
 

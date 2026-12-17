@@ -17,8 +17,10 @@ import fg from "fast-glob";
 import {
   sourceSchema,
   type FileSource,
+  type FilesSource,
   type FromRunSource,
   type GlobSource,
+  type JsonlFormat,
   type JsonlSource,
   type Projection,
   type Source,
@@ -71,6 +73,11 @@ export interface SourceItem {
   contentHash: string;
 }
 
+export interface SourceReadReport {
+  warnings: string[];
+  itemsSkipped: number;
+}
+
 export interface ReadSourceOptions {
   allowedRoot: string;
   /** Нужен для `from_run` и перезагрузки содержимого прошлых прогонов. */
@@ -81,6 +88,18 @@ export interface ReadSourceOptions {
   depth?: number;
   /** Предохранитель размера медиафайла (байт); по умолчанию 100/50 MiB. */
   maxMediaBytes?: number;
+  /** Сбор предупреждений и числа пропущенных элементов источника. */
+  report?: SourceReadReport;
+}
+
+function pushWarning(report: SourceReadReport | undefined, message: string): void {
+  report?.warnings.push(message);
+}
+
+function skipSourceItem(report: SourceReadReport | undefined, message: string): void {
+  if (report === undefined) return;
+  report.itemsSkipped += 1;
+  report.warnings.push(message);
 }
 
 const MAX_SOURCE_DEPTH = 3;
@@ -286,6 +305,62 @@ function readFileSource(
   return items;
 }
 
+// --- files ----------------------------------------------------------------
+
+function readFilesSource(
+  source: FilesSource,
+  options: ReadSourceOptions,
+): SourceItem[] {
+  const root = path.resolve(options.allowedRoot);
+  try {
+    realpathSync(root);
+  } catch {
+    throw new SourceError("source_not_found", `DECIDE_ALLOWED_ROOT не найден: ${root}`);
+  }
+  const used = new Set<string>();
+  const seenRefs = new Set<string>();
+  const items: SourceItem[] = [];
+
+  for (const inputPath of source.paths) {
+    let absolute: string;
+    try {
+      absolute = resolveInsideRoot(inputPath, options.allowedRoot);
+    } catch (error) {
+      if (error instanceof SourceError && error.code === "path_outside_root") {
+        throw error;
+      }
+      const reason = error instanceof Error ? error.message : String(error);
+      skipSourceItem(options.report, `files: пропущен ${inputPath}: ${reason}`);
+      continue;
+    }
+
+    const ref = relativeRef(root, absolute);
+    if (seenRefs.has(ref)) continue;
+    seenRefs.add(ref);
+
+    let content: string;
+    try {
+      content = readTextFile(absolute);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      skipSourceItem(options.report, `files: пропущен ${ref}: ${reason}`);
+      continue;
+    }
+
+    items.push({
+      id: uniqueId(ref, used),
+      content,
+      seqIndex: items.length,
+      sourceRef: ref,
+      meta: { path: ref, source: "files" },
+      parts: [{ type: "text", text: content }],
+      contentHash: hashContent(content),
+    });
+  }
+
+  return items;
+}
+
 // --- glob -----------------------------------------------------------------
 
 function normalizeGlobPattern(pattern: string): string {
@@ -300,6 +375,18 @@ function normalizeGlobPattern(pattern: string): string {
   return normalized;
 }
 
+function baseIgnoreReason(relativePath: string): string {
+  const normalized = relativePath.split(path.sep).join("/");
+  const segments = normalized.split("/");
+  if (segments.includes(".git")) return ".git";
+  if (segments.includes("node_modules")) return "node_modules";
+  if (segments.includes("dist")) return "dist";
+  if (segments.includes("build")) return "build";
+  if (segments.includes(".venv")) return ".venv";
+  if (normalized.endsWith(".lock")) return "*.lock";
+  return "BASE_IGNORE";
+}
+
 async function readGlobSource(
   source: GlobSource,
   options: ReadSourceOptions,
@@ -308,21 +395,57 @@ async function readGlobSource(
   const realRoot = realpathSync(root);
   const pattern = normalizeGlobPattern(source.pattern);
   const maxFiles = source.max_files ?? GLOB_MAX_FILES_DEFAULT;
-
-  const matches = await fg(pattern, {
+  const customIgnore = (source.ignore ?? []).map((pattern) =>
+    pattern.split(path.sep).join("/"),
+  );
+  const globBase = {
     cwd: root,
     onlyFiles: true,
-    dot: false,
     followSymbolicLinks: false,
     unique: true,
     suppressErrors: true,
+  } as const;
+  const includeDefaultIgnored = source.include_default_ignored === true;
+
+  const matches = await fg(pattern, {
+    ...globBase,
+    // dot-каталоги (.git, .venv) входят в BASE_IGNORE: включаем их только
+    // при явном include_default_ignored, иначе они не должны всплывать.
+    dot: includeDefaultIgnored,
     ignore: [
-      ...BASE_IGNORE,
-      ...(source.ignore ?? []).map((pattern) =>
-        pattern.split(path.sep).join("/"),
-      ),
+      ...(includeDefaultIgnored ? [] : BASE_IGNORE),
+      ...customIgnore,
     ],
   });
+
+  if (!includeDefaultIgnored) {
+    // Отдельный проход без BASE_IGNORE нужен только для предупреждения:
+    // видно, сколько файлов и из каких игнорируемых каталогов выпало, включая
+    // dot-каталоги .git/.venv.
+    const allMatches = await fg(pattern, {
+      ...globBase,
+      dot: true,
+      ignore: customIgnore,
+    });
+    const visible = new Set(matches);
+    const ignored = allMatches.filter((match) => !visible.has(match));
+    if (ignored.length > 0) {
+      const reasonCounts = new Map<string, number>();
+      for (const match of ignored) {
+        const reason = baseIgnoreReason(match);
+        reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
+      }
+      const reasons = [...reasonCounts.entries()]
+        .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+        .map(([reason, count]) => `${reason}: ${count}`)
+        .join(", ");
+      pushWarning(
+        options.report,
+        `glob: BASE_IGNORE исключил ${ignored.length} файл(ов) (${reasons}); ` +
+          `используйте source type="files" или include_default_ignored=true, чтобы обработать их явно.`,
+      );
+    }
+  }
 
   matches.sort((left, right) => left.localeCompare(right));
 
@@ -435,6 +558,442 @@ function buildSkeleton(fields: SessionFields): string {
   return lines.join("\n");
 }
 
+// --- Pi v3 session JSONL ---------------------------------------------------
+
+const IMAGE_OMITTED = "[image omitted]";
+const DATA_IMAGE_RE =
+  /data:image\/[a-zA-Z0-9.+-]+(?:;[a-zA-Z0-9=._-]+)*;base64,[A-Za-z0-9+/=]+/g;
+
+function stripImageData(text: string): string {
+  return text.replace(DATA_IMAGE_RE, IMAGE_OMITTED);
+}
+
+function sanitizePiValue(value: unknown): unknown {
+  if (typeof value === "string") return stripImageData(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizePiValue(item));
+  const record = asRecord(value);
+  if (record === null) return value;
+  if (record["type"] === "image" || record["type"] === "image_url") {
+    return IMAGE_OMITTED;
+  }
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    sanitized[key] = sanitizePiValue(entry);
+  }
+  return sanitized;
+}
+
+interface PiToolCallBlock {
+  id: string | null;
+  name: string;
+  arguments: unknown;
+}
+
+interface PiExtractedContent {
+  text: string;
+  thinking: string;
+  toolCalls: PiToolCallBlock[];
+}
+
+function extractPiContent(content: unknown): PiExtractedContent {
+  const textParts: string[] = [];
+  const thinkingParts: string[] = [];
+  const toolCalls: PiToolCallBlock[] = [];
+
+  const pushText = (value: unknown): void => {
+    if (typeof value !== "string" || value.length === 0) return;
+    const clean = stripImageData(value);
+    if (clean.length > 0) textParts.push(clean);
+  };
+  const pushThinking = (value: unknown): void => {
+    if (typeof value !== "string" || value.length === 0) return;
+    const clean = stripImageData(value);
+    if (clean.length > 0) thinkingParts.push(clean);
+  };
+
+  const visit = (value: unknown): void => {
+    if (typeof value === "string") {
+      pushText(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    const record = asRecord(value);
+    if (record === null) return;
+    const type = record["type"];
+
+    if (type === "text") {
+      pushText(record["text"]);
+      return;
+    }
+    if (type === "thinking" || type === "reasoning") {
+      pushThinking(record["thinking"] ?? record["text"] ?? record["reasoning"]);
+      return;
+    }
+    if (type === "image" || type === "image_url") {
+      textParts.push(IMAGE_OMITTED);
+      return;
+    }
+    if (type === "toolCall" || type === "tool_call") {
+      const name =
+        toText(record["name"] ?? record["toolName"] ?? record["tool_name"]) ??
+        "unknown";
+      const id = toText(record["id"] ?? record["toolCallId"] ?? record["tool_call_id"]);
+      toolCalls.push({
+        id,
+        name,
+        arguments: record["arguments"] ?? record["args"] ?? record["input"] ?? {},
+      });
+      return;
+    }
+    if (type === "toolResult" || type === "tool_result") {
+      if (record["content"] !== undefined) visit(record["content"]);
+      if (record["text"] !== undefined) pushText(record["text"]);
+      return;
+    }
+    if (typeof record["text"] === "string") {
+      pushText(record["text"]);
+      return;
+    }
+  };
+
+  visit(content);
+  return {
+    text: textParts.filter((part) => part.length > 0).join("\n"),
+    thinking: thinkingParts.filter((part) => part.length > 0).join("\n"),
+    toolCalls,
+  };
+}
+
+interface PiMessageEntry {
+  lineNumber: number;
+  record: Record<string, unknown>;
+  message: Record<string, unknown>;
+}
+
+interface PiToolResultInfo {
+  lineNumber: number;
+  text: string;
+  isError: boolean;
+  toolName: string | null;
+}
+
+interface PiNormalizedStep {
+  stepId: string;
+  role: string;
+  toolName: string | null;
+  text: string;
+  thinking: string;
+  toolArgs: string | null;
+  toolResult: string | null;
+  isError: boolean;
+  status: string | null;
+  error: string | null;
+  lineNumber: number;
+}
+
+function detectPiSessionV3(text: string): boolean {
+  let inspected = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim().length === 0) continue;
+    if (inspected >= 200) break;
+    inspected += 1;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const record = asRecord(parsed);
+    if (record === null) continue;
+    const type = record["type"];
+    // Сильная подпись Pi v3 — вложенное message с role/content либо заголовок
+    // сессии с версией/рабочей директорией. Отдельная служебная строка
+    // (model_change и т.п.) сама по себе не должна переводить произвольный
+    // generic JSONL в Pi-парсер.
+    if (
+      type === "session" &&
+      (typeof record["version"] === "number" || typeof record["cwd"] === "string")
+    ) {
+      return true;
+    }
+    if (type === "message") {
+      const message = asRecord(record["message"]);
+      if (
+        message !== null &&
+        typeof message["role"] === "string" &&
+        (Array.isArray(message["content"]) ||
+          typeof message["content"] === "string" ||
+          typeof message["toolCallId"] === "string" ||
+          typeof message["toolName"] === "string" ||
+          typeof message["isError"] === "boolean")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function parsePiSessionEntries(text: string): PiMessageEntry[] {
+  const entries: PiMessageEntry[] = [];
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
+    if (line.trim().length === 0) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const record = asRecord(parsed);
+    if (record === null || record["type"] !== "message") continue;
+    const message = asRecord(record["message"]);
+    if (message === null) continue;
+    entries.push({ lineNumber: index + 1, record, message });
+  }
+  return entries;
+}
+
+function piStepId(
+  entry: PiMessageEntry,
+  idField: string | undefined,
+): string {
+  if (idField !== undefined) {
+    const fromRecord = toText(entry.record[idField]);
+    if (fromRecord !== null) return fromRecord;
+    const fromMessage = toText(entry.message[idField]);
+    if (fromMessage !== null) return fromMessage;
+  }
+  const recordId = toText(entry.record["id"]);
+  if (recordId !== null) return recordId;
+  const messageId = toText(entry.message["id"]);
+  if (messageId !== null) return messageId;
+  return `line_${String(entry.lineNumber).padStart(4, "0")}`;
+}
+
+function serializePiToolArgs(calls: PiToolCallBlock[]): string | null {
+  if (calls.length === 0) return null;
+  if (calls.length === 1) {
+    const raw = calls[0]?.arguments;
+    if (typeof raw === "string") return stripImageData(raw);
+    try {
+      return JSON.stringify(sanitizePiValue(raw ?? {}));
+    } catch {
+      return String(raw);
+    }
+  }
+  try {
+    return JSON.stringify(
+      calls.map((call) => ({
+        tool: call.name,
+        arguments: sanitizePiValue(call.arguments ?? {}),
+      })),
+    );
+  } catch {
+    return calls.map((call) => call.name).join("+");
+  }
+}
+
+function buildPiSteps(
+  entries: PiMessageEntry[],
+  idField: string | undefined,
+): PiNormalizedStep[] {
+  const resultsByCallId = new Map<string, PiToolResultInfo>();
+  for (const entry of entries) {
+    if (toText(entry.message["role"]) !== "toolResult") continue;
+    const callId =
+      toText(entry.message["toolCallId"]) ??
+      toText(entry.message["tool_call_id"]);
+    if (callId === null) continue;
+    const extracted = extractPiContent(entry.message["content"]);
+    resultsByCallId.set(callId, {
+      lineNumber: entry.lineNumber,
+      text: extracted.text,
+      isError: entry.message["isError"] === true,
+      toolName:
+        toText(entry.message["toolName"]) ?? toText(entry.message["tool_name"]),
+    });
+  }
+
+  const consumedResultLines = new Set<number>();
+  const steps: PiNormalizedStep[] = [];
+  for (const entry of entries) {
+    const role = toText(entry.message["role"]) ?? "unknown";
+    const stepId = piStepId(entry, idField);
+
+    if (role === "toolResult") {
+      if (consumedResultLines.has(entry.lineNumber)) continue;
+      const callId =
+        toText(entry.message["toolCallId"]) ??
+        toText(entry.message["tool_call_id"]);
+      const result = callId === null ? undefined : resultsByCallId.get(callId);
+      const extracted = extractPiContent(entry.message["content"]);
+      const isError = entry.message["isError"] === true || result?.isError === true;
+      const resultText = extracted.text.length > 0 ? extracted.text : result?.text ?? null;
+      steps.push({
+        stepId,
+        role,
+        toolName:
+          toText(entry.message["toolName"]) ??
+          toText(entry.message["tool_name"]) ??
+          result?.toolName ??
+          null,
+        text: "",
+        thinking: extracted.thinking,
+        toolArgs: null,
+        toolResult: resultText,
+        isError,
+        status: isError ? "error" : resultText !== null ? "ok" : null,
+        error: isError ? (resultText ?? "tool_error") : null,
+        lineNumber: entry.lineNumber,
+      });
+      continue;
+    }
+
+    const extracted = extractPiContent(entry.message["content"]);
+    if (role === "assistant") {
+      const resultInfos = extracted.toolCalls
+        .map((call) => (call.id === null ? undefined : resultsByCallId.get(call.id)))
+        .filter((result): result is PiToolResultInfo => result !== undefined);
+      for (const result of resultInfos) consumedResultLines.add(result.lineNumber);
+      const resultText = resultInfos
+        .map((result) => result.text)
+        .filter((text) => text.length > 0)
+        .join("\n");
+      const toolResult = resultText.length > 0 ? resultText : null;
+      const isError = resultInfos.some((result) => result.isError);
+      const toolName =
+        extracted.toolCalls.length > 0
+          ? extracted.toolCalls.map((call) => call.name).join("+")
+          : null;
+      steps.push({
+        stepId,
+        role,
+        toolName,
+        text: extracted.text,
+        thinking: extracted.thinking,
+        toolArgs: serializePiToolArgs(extracted.toolCalls),
+        toolResult,
+        isError,
+        status: isError ? "error" : toolName !== null ? "ok" : null,
+        error: isError ? (toolResult ?? "tool_error") : null,
+        lineNumber: entry.lineNumber,
+      });
+      continue;
+    }
+
+    steps.push({
+      stepId,
+      role,
+      toolName: null,
+      text: extracted.text,
+      thinking: extracted.thinking,
+      toolArgs: null,
+      toolResult: null,
+      isError: false,
+      status: null,
+      error: null,
+      lineNumber: entry.lineNumber,
+    });
+  }
+  return steps;
+}
+
+function buildPiSkeleton(step: PiNormalizedStep): string {
+  const lines = [`step_id: ${step.stepId}`, `role: ${step.role}`];
+  if (step.toolName !== null) lines.push(`tool_name: ${step.toolName}`);
+  if (step.text.length > 0) lines.push(`text: ${truncate(step.text, 300)}`);
+  if (step.thinking.length > 0) {
+    const summary = reasoningSummary(step.thinking);
+    lines.push(
+      `thinking: ${summary.toks} toks, ${summary.chars} chars; first: "${truncate(summary.first, 200)}"; last: "${truncate(summary.last, 200)}"; reversals: ${summary.reversals}`,
+    );
+  }
+  if (step.toolArgs !== null) {
+    lines.push(`tool_args: ${truncate(step.toolArgs, 300)}`);
+  }
+  if (step.toolResult !== null) {
+    lines.push(`tool_result: ${truncate(step.toolResult, 300)}`);
+  }
+  lines.push(`is_error: ${step.isError}`);
+  return lines.join("\n");
+}
+
+function piFullObject(step: PiNormalizedStep): Record<string, unknown> {
+  return {
+    step_id: step.stepId,
+    role: step.role,
+    tool_name: step.toolName,
+    text: step.text,
+    thinking: step.thinking,
+    tool_args: step.toolArgs,
+    tool_result: step.toolResult,
+    is_error: step.isError,
+  };
+}
+
+function readPiSessionV3Source(
+  source: JsonlSource,
+  options: ReadSourceOptions,
+  ref: string,
+  text: string,
+  projection: Projection,
+): SourceItem[] {
+  const entries = parsePiSessionEntries(text);
+  const steps = buildPiSteps(entries, source.id_field);
+  const offset = source.offset ?? 0;
+  const limit = source.limit ?? Number.POSITIVE_INFINITY;
+  const end = Number.isFinite(limit) ? offset + limit : undefined;
+  const selected = steps.slice(offset, end);
+  const prefilterSteps: PrefilterStep[] = selected.map((step) => ({
+    stepId: step.stepId,
+    toolName: step.toolName,
+    argsText: step.toolArgs,
+    reasoning: step.thinking.length > 0 ? step.thinking : null,
+    status: step.status,
+    error: step.error,
+    invalidJson: false,
+  }));
+  const tags = source.prefilter_tags
+    ? computePrefilterTags(prefilterSteps)
+    : null;
+
+  const used = new Set<string>();
+  return selected.map((step, index) => {
+    let content: string;
+    const normalized = piFullObject(step);
+    if (projection === "skeleton") {
+      content = buildPiSkeleton(step);
+    } else if (projection === "full") {
+      content = JSON.stringify(normalized, null, 2);
+    } else {
+      content = JSON.stringify(normalized);
+    }
+    const tagLine = tags?.[index] ? formatPrefilterTags(tags[index]) : null;
+    if (tagLine !== null && projection === "skeleton") {
+      content = `${content}\n${tagLine}`;
+    }
+    return {
+      id: uniqueId(step.stepId, used),
+      content,
+      seqIndex: index,
+      sourceRef: `${ref}#L${step.lineNumber}`,
+      meta: {
+        path: ref,
+        line: step.lineNumber,
+        projection,
+        jsonlFormat: "pi_session_v3",
+        role: step.role,
+        stepId: step.stepId,
+      },
+      parts: [{ type: "text", text: content }],
+      contentHash: hashContent(content),
+    };
+  });
+}
+
 interface JsonlRow {
   lineNumber: number;
   rawLine: string;
@@ -444,11 +1003,11 @@ interface JsonlRow {
   invalidJson: boolean;
 }
 
-function parseJsonlRows(source: JsonlSource): JsonlRow[] {
+function parseJsonlRows(source: JsonlSource, content?: string): JsonlRow[] {
   const absolutePath = source.path;
   const offset = source.offset ?? 0;
   const limit = source.limit ?? Number.POSITIVE_INFINITY;
-  const text = readTextFile(absolutePath);
+  const text = content ?? readTextFile(absolutePath);
   const lines = text.split(/\r?\n/);
   const rows: JsonlRow[] = [];
 
@@ -507,7 +1066,17 @@ function readJsonlSource(
   const absolute = resolveInsideRoot(source.path, options.allowedRoot);
   const ref = relativeRef(options.allowedRoot, absolute);
   const projection = options.projection ?? source.projection ?? "raw";
-  const rows = parseJsonlRows({ ...source, path: absolute });
+  const text = readTextFile(absolute);
+  const format: JsonlFormat =
+    source.jsonl_format === "generic" || source.jsonl_format === "pi_session_v3"
+      ? source.jsonl_format
+      : detectPiSessionV3(text)
+        ? "pi_session_v3"
+        : "generic";
+  if (format === "pi_session_v3") {
+    return readPiSessionV3Source(source, options, ref, text, projection);
+  }
+  const rows = parseJsonlRows({ ...source, path: absolute }, text);
 
   const steps: PrefilterStep[] = rows.map((row) => ({
     stepId: row.fields.stepId,
@@ -551,6 +1120,7 @@ function readJsonlSource(
         path: ref,
         line: row.lineNumber,
         projection,
+        jsonlFormat: "generic",
         invalidJson: row.invalidJson,
       },
       parts: [{ type: "text", text: content }],
@@ -589,14 +1159,36 @@ function mergeEpisodes(seqIndexes: number[]): number[][] {
   return episodes;
 }
 
+export const TARGET_ITEM_MARKER_PREFIX = "=== TARGET ITEM [";
+export const CONTEXT_ITEM_MARKER_PREFIX = "--- CONTEXT ";
+
+/** Есть ли в тексте эпизода маркер целевого шага. */
+export function hasTargetItemMarker(content: string): boolean {
+  return (
+    content.includes(TARGET_ITEM_MARKER_PREFIX) &&
+    content.includes("(EVALUATE THIS ITEM) ===")
+  );
+}
+
+/** Число заголовков эпизода: целевой шаг и соседи CONTEXT. */
+export function countEpisodeMarkers(content: string): number {
+  return content
+    .split(/\r?\n/)
+    .filter(
+      (line) =>
+        line.startsWith(TARGET_ITEM_MARKER_PREFIX) ||
+        line.startsWith(CONTEXT_ITEM_MARKER_PREFIX),
+    ).length;
+}
+
 function formatEpisode(
   episode: SourceItem[],
   contentById: Map<string, string>,
   targetId: string,
 ): string {
+  const target = episode.find((item) => item.id === targetId);
   return episode
     .map((item) => {
-      const marker = item.id === targetId ? " [target]" : "";
       const content = contentById.get(item.id);
       if (content === undefined) {
         throw new SourceError(
@@ -604,7 +1196,12 @@ function formatEpisode(
           `Не удалось перезагрузить элемент ${item.id} родительского прогона`,
         );
       }
-      return `--- ${item.id} (seq ${item.seqIndex})${marker} ---\n${content}`;
+      if (item.id === targetId) {
+        return `${TARGET_ITEM_MARKER_PREFIX}${item.id}] (EVALUATE THIS ITEM) ===\n${content}`;
+      }
+      const side =
+        target !== undefined && item.seqIndex < target.seqIndex ? "BEFORE" : "AFTER";
+      return `${CONTEXT_ITEM_MARKER_PREFIX}${side} [${item.id}] ---\n${content}`;
     })
     .join("\n\n");
 }
@@ -799,6 +1396,8 @@ export async function readSource(
       return readTextSource(source);
     case "file":
       return readFileSource(source, options);
+    case "files":
+      return readFilesSource(source, options);
     case "glob":
       return readGlobSource(source, options);
     case "jsonl":

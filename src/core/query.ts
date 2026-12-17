@@ -8,6 +8,7 @@
  */
 import type { ContentPart } from "./media.js";
 import {
+  QUESTION_ID_PATTERN,
   filterExprSchema,
   type FilterCondition,
   type FilterExpr,
@@ -54,6 +55,10 @@ export interface FilterQueryInput {
   sortBy?: SortSpec;
   limit?: number;
   offset?: number;
+  /** Компактный режим: плоские значения без preview/probabilities. */
+  compact?: boolean;
+  /** Оставить в ответе только перечисленные question_id. */
+  questions?: string[];
 }
 
 export interface AnswerView {
@@ -80,6 +85,21 @@ export interface FilterResult {
   /** Сколько элементов подходит под фильтр всего (до limit/offset). */
   total: number;
   items: FilteredItem[];
+}
+
+export interface CompactFilteredItem {
+  item_id: string;
+  status: ItemStatus;
+  values: Record<string, number | string | null>;
+}
+
+export interface CompactFilterResult {
+  runId: string;
+  /** Сколько элементов подходит под фильтр всего (до limit/offset). */
+  total: number;
+  /** Сколько элементов реально возвращено после limit/offset. */
+  returned: number;
+  items: CompactFilteredItem[];
 }
 
 export const FILTER_LIMIT_DEFAULT = 20;
@@ -260,8 +280,50 @@ export function selectItemIds(
   return rows.map((row) => String(row["item_id"]));
 }
 
+function parseQuestionFilter(input: string[] | undefined): Set<string> | null {
+  if (input === undefined) return null;
+  if (!Array.isArray(input)) {
+    throw new QueryError("invalid_query", "questions должен быть массивом question_id");
+  }
+  const set = new Set<string>();
+  for (const questionId of input) {
+    if (
+      typeof questionId !== "string" ||
+      !QUESTION_ID_PATTERN.test(questionId)
+    ) {
+      throw new QueryError(
+        "invalid_query",
+        `Некорректный question_id в questions: ${String(questionId)}`,
+      );
+    }
+    set.add(questionId);
+  }
+  return set;
+}
+
+function compactAnswerValue(answer: AnswerView): number | string | null {
+  if (answer.type === "bool") return answer.prob ?? null;
+  if (answer.type === "score") return answer.score ?? null;
+  return answer.choice ?? null;
+}
+
 /** Режим `filter`: элементы и их ответы по декларативному фильтру. */
-export function filterRun(store: RunStore, input: FilterQueryInput): FilterResult {
+export function filterRun(
+  store: RunStore,
+  input: FilterQueryInput & { compact: true },
+): CompactFilterResult;
+export function filterRun(
+  store: RunStore,
+  input: FilterQueryInput & { compact?: false },
+): FilterResult;
+export function filterRun(
+  store: RunStore,
+  input: FilterQueryInput,
+): FilterResult | CompactFilterResult;
+export function filterRun(
+  store: RunStore,
+  input: FilterQueryInput,
+): FilterResult | CompactFilterResult {
   assertRun(store, input.runId);
   const where = parseWhere(input.where);
   const sort = parseSort(input.sortBy);
@@ -270,6 +332,7 @@ export function filterRun(store: RunStore, input: FilterQueryInput): FilterResul
   if (!Number.isInteger(offset) || offset < 0) {
     throw new QueryError("invalid_query", `offset должен быть >= 0: ${input.offset}`);
   }
+  const questionFilter = parseQuestionFilter(input.questions);
 
   const compiled = compileWhere(input.runId, where);
   const countRow = store.queryOne(
@@ -299,9 +362,40 @@ export function filterRun(store: RunStore, input: FilterQueryInput): FilterResul
   const itemIds = itemRows.map((row) => String(row["item_id"]));
   const answers = new Map<string, Record<string, AnswerView>>();
   for (const record of store.listAnswers(input.runId, itemIds)) {
+    if (questionFilter !== null && !questionFilter.has(record.questionId)) {
+      continue;
+    }
     const perItem = answers.get(record.itemId) ?? {};
     perItem[record.questionId] = toAnswerView(record);
     answers.set(record.itemId, perItem);
+  }
+
+  if (input.compact === true) {
+    const items: CompactFilteredItem[] = itemRows.map((row) => {
+      const itemId = String(row["item_id"]);
+      const itemAnswers = answers.get(itemId) ?? {};
+      const values: Record<string, number | string | null> = {};
+      const questionIds =
+        input.questions === undefined
+          ? Object.keys(itemAnswers)
+          : input.questions;
+      for (const questionId of questionIds) {
+        const answer = itemAnswers[questionId];
+        if (answer === undefined) continue;
+        values[questionId] = compactAnswerValue(answer);
+      }
+      return {
+        item_id: itemId,
+        status: row["status"] as ItemStatus,
+        values,
+      };
+    });
+    return {
+      runId: input.runId,
+      total,
+      returned: items.length,
+      items,
+    };
   }
 
   return {

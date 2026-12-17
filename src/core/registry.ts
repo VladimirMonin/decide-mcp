@@ -132,6 +132,13 @@ export interface ResolvedModel extends ModelPassport {
   modelId: string;
 }
 
+export function providerSupportsModel(
+  alias: ModelAlias,
+  provider: ProviderName,
+): boolean {
+  return MODEL_REGISTRY[alias]?.providerModelIds[provider] !== undefined;
+}
+
 export function getModel(
   alias: ModelAlias,
   provider: ProviderName,

@@ -422,9 +422,12 @@ test("from_run берёт только цели, подтягивает сосе
 
     assert.equal(items.length, 1);
     assert.equal(items[0]?.id, "i1");
-    assert.match(items[0]?.content ?? "", /--- i0 \(seq 0\) ---/);
-    assert.match(items[0]?.content ?? "", /--- i1 \(seq 1\) \[target\] ---/);
-    assert.match(items[0]?.content ?? "", /--- i2 \(seq 2\) ---/);
+    assert.match(items[0]?.content ?? "", /--- CONTEXT BEFORE \[i0\] ---/);
+    assert.match(
+      items[0]?.content ?? "",
+      /=== TARGET ITEM \[i1\] \(EVALUATE THIS ITEM\) ===/,
+    );
+    assert.match(items[0]?.content ?? "", /--- CONTEXT AFTER \[i2\] ---/);
     assert.deepEqual(items[0]?.meta["episode"], ["i0", "i1", "i2"]);
 
     const all = await readSource(
@@ -607,6 +610,315 @@ test("from_run клампит context_window тем же потолком, чт�
     assert.equal(episode.at(-1), "i25");
   } finally {
     store.close();
+    cleanup(root);
+  }
+});
+
+test("jsonl Pi v3: автоопределение, thinking/toolCall/toolResult, skeleton/full и image omitted", async () => {
+  const root = makeRoot();
+  const imageData = "data:image/png;base64," + "QUJD".repeat(20);
+  const lines = [
+    JSON.stringify({ type: "session", version: 3, id: "ses_1" }),
+    JSON.stringify({ type: "model_change", model: "test-model" }),
+    JSON.stringify({ type: "context_edit", reason: "meta" }),
+    JSON.stringify({
+      type: "message",
+      id: "msg_user",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: "Посмотри файл" },
+          { type: "image", data: imageData },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "msg_assistant",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "thinking",
+            thinking:
+              "Wait, файл может быть недоступен. Actually проверю путь. Подождите, начну с чтения.",
+          },
+          { type: "text", text: "Читаю README" },
+          {
+            type: "toolCall",
+            id: "call_read",
+            name: "read",
+            arguments: { path: "README.md", preview: imageData },
+          },
+          {
+            type: "toolCall",
+            id: "call_bash",
+            name: "bash",
+            arguments: { command: "cat missing" },
+          },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "msg_res",
+      message: {
+        role: "toolResult",
+        toolCallId: "call_read",
+        toolName: "read",
+        isError: false,
+        content: [
+          { type: "text", text: "# README\nСодержимое" },
+          { type: "image", data: imageData },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "msg_err",
+      message: {
+        role: "toolResult",
+        toolCallId: "call_bash",
+        toolName: "bash",
+        isError: true,
+        content: [{ type: "text", text: "Permission denied" }],
+      },
+    }),
+    JSON.stringify({ type: "compaction", summary: "старая история" }),
+    JSON.stringify({
+      type: "message",
+      id: "msg_final",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "Готово" }],
+      },
+    }),
+  ];
+  write(root, "pi-session.jsonl", lines.join("\n"));
+
+  try {
+    const skeletonReport = { warnings: [] as string[], itemsSkipped: 0 };
+    const skeleton = await readSource(
+      {
+        type: "jsonl",
+        path: "pi-session.jsonl",
+        projection: "skeleton",
+        prefilter_tags: true,
+      },
+      { allowedRoot: root, report: skeletonReport },
+    );
+
+    // Мета-строки session/model_change/context_edit/compaction не стали шагами.
+    assert.deepEqual(
+      skeleton.map((item) => item.id),
+      ["msg_user", "msg_assistant", "msg_final"],
+    );
+    assert.equal(skeletonReport.itemsSkipped, 0);
+    assert.equal(skeleton[0]?.meta["jsonlFormat"], "pi_session_v3");
+
+    const userSkeleton = skeleton[0]?.content ?? "";
+    assert.match(userSkeleton, /step_id: msg_user/);
+    assert.match(userSkeleton, /role: user/);
+    assert.match(userSkeleton, /\[image omitted\]/);
+    assert.equal(userSkeleton.includes("base64"), false);
+    assert.equal(userSkeleton.includes("QUJD"), false);
+
+    const assistantSkeleton = skeleton[1]?.content ?? "";
+    assert.match(assistantSkeleton, /tool_name: read\+bash/);
+    assert.match(assistantSkeleton, /thinking: \d+ toks/);
+    assert.match(assistantSkeleton, /tool_args:/);
+    assert.match(assistantSkeleton, /tool_result:/);
+    assert.match(assistantSkeleton, /is_error: true/);
+    assert.match(assistantSkeleton, /\[.*tool_error.*\]/);
+    assert.equal(assistantSkeleton.includes("base64"), false);
+
+    // Явный generic отключает Pi v3-разбор и сохраняет старую построчную обработку.
+    const generic = await readSource(
+      {
+        type: "jsonl",
+        path: "pi-session.jsonl",
+        jsonl_format: "generic",
+      },
+      { allowedRoot: root },
+    );
+    assert.equal(generic.length, 9);
+    assert.equal(generic[0]?.meta["jsonlFormat"], "generic");
+
+    // Явный pi_session_v3 + full раскрывает полный thinking/результаты без base64.
+    const full = await readSource(
+      {
+        type: "jsonl",
+        path: "pi-session.jsonl",
+        jsonl_format: "pi_session_v3",
+        projection: "full",
+      },
+      { allowedRoot: root },
+    );
+    const assistant = JSON.parse(full[1]?.content ?? "{}") as Record<string, unknown>;
+    assert.equal(assistant["step_id"], "msg_assistant");
+    assert.equal(assistant["role"], "assistant");
+    assert.equal(assistant["tool_name"], "read+bash");
+    assert.match(String(assistant["thinking"]), /Wait, файл может быть недоступен/);
+    assert.match(String(assistant["text"]), /Читаю README/);
+    assert.match(String(assistant["tool_args"]), /README\.md/);
+    assert.match(String(assistant["tool_result"]), /Содержимое/);
+    assert.match(String(assistant["tool_result"]), /\[image omitted\]/);
+    assert.equal(assistant["is_error"], true);
+    assert.equal(JSON.stringify(full).includes("base64"), false);
+    assert.equal(JSON.stringify(full).includes("QUJD"), false);
+
+    // Явный pi_session_v3 с offset/limit режет уже нормализованные шаги.
+    const sliced = await readSource(
+      {
+        type: "jsonl",
+        path: "pi-session.jsonl",
+        jsonl_format: "pi_session_v3",
+        projection: "skeleton",
+        offset: 1,
+        limit: 1,
+      },
+      { allowedRoot: root },
+    );
+    assert.deepEqual(sliced.map((item) => item.id), ["msg_assistant"]);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("jsonl auto не принимает generic JSONL за Pi v3 из-за служебного type", async () => {
+  const root = makeRoot();
+  write(
+    root,
+    "generic-with-type.jsonl",
+    [
+      JSON.stringify({ type: "model_change", step_id: "s1", role: "assistant", content: "generic step" }),
+      JSON.stringify({ type: "custom", step_id: "s2", role: "user", content: "another generic" }),
+    ].join("\n"),
+  );
+  try {
+    const items = await readSource(
+      { type: "jsonl", path: "generic-with-type.jsonl", id_field: "step_id" },
+      { allowedRoot: root },
+    );
+    assert.deepEqual(
+      items.map((item) => item.id),
+      ["s1", "s2"],
+    );
+    assert.equal(items[0]?.meta["jsonlFormat"], "generic");
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("files включает build/, дедуплицирует и пропускает бинарник/отсутствующий файл", async () => {
+  const base = makeRoot();
+  const root = path.join(base, "root");
+  mkdirSync(root);
+  write(root, "build/build.py", "print('build')");
+  write(root, "build/install.iss", "[Setup]");
+  write(root, "src/a.ts", "export const a = 1;");
+  write(root, "bin.dat", Buffer.from([0, 1, 2, 3]));
+  write(base, "secret.txt", "secret");
+
+  try {
+    const report = { warnings: [] as string[], itemsSkipped: 0 };
+    const items = await readSource(
+      {
+        type: "files",
+        paths: [
+          "build/build.py",
+          "./build/build.py",
+          "src/a.ts",
+          "bin.dat",
+          "missing.ts",
+        ],
+      },
+      { allowedRoot: root, report },
+    );
+
+    assert.deepEqual(
+      items.map((item) => item.id),
+      ["build/build.py", "src/a.ts"],
+    );
+    assert.equal(items[0]?.content, "print('build')");
+    assert.equal(report.itemsSkipped, 2);
+    assert.equal(report.warnings.length, 2);
+    assert.ok(report.warnings.some((warning) => /bin\.dat/.test(warning)));
+    assert.ok(report.warnings.some((warning) => /missing\.ts/.test(warning)));
+
+    await assert.rejects(
+      readSource(
+        { type: "files", paths: ["../secret.txt"] },
+        { allowedRoot: root },
+      ),
+      isSourceError("path_outside_root"),
+    );
+    await assert.rejects(
+      readSource(
+        { type: "files", paths: [path.join(base, "secret.txt")] },
+        { allowedRoot: root },
+      ),
+      isSourceError("path_outside_root"),
+    );
+    await assert.rejects(
+      readSource(
+        { type: "files", paths: ["ok.ts"] },
+        { allowedRoot: path.join(base, "missing-root") },
+      ),
+      isSourceError("source_not_found"),
+    );
+  } finally {
+    cleanup(base);
+  }
+});
+
+test("glob предупреждает о BASE_IGNORE и умеет include_default_ignored", async () => {
+  const root = makeRoot();
+  write(root, "build/build.py", "build");
+  write(root, "dist/out.js", "dist");
+  write(root, "src/a.ts", "src");
+  write(root, ".git/config", "git");
+  write(root, ".venv/pyvenv.cfg", "venv");
+
+  try {
+    const report = { warnings: [] as string[], itemsSkipped: 0 };
+    const visible = await readSource(
+      { type: "glob", pattern: "**/*" },
+      { allowedRoot: root, report },
+    );
+    assert.deepEqual(visible.map((item) => item.id), ["src/a.ts"]);
+    assert.equal(report.itemsSkipped, 0);
+    assert.ok(
+      report.warnings.some(
+        (warning) =>
+          warning.includes("BASE_IGNORE") &&
+          warning.includes("build") &&
+          warning.includes("dist") &&
+          warning.includes(".git") &&
+          warning.includes(".venv") &&
+          warning.includes("4"),
+      ),
+    );
+
+    const targetedReport = { warnings: [] as string[], itemsSkipped: 0 };
+    const targeted = await readSource(
+      { type: "glob", pattern: "build/**" },
+      { allowedRoot: root, report: targetedReport },
+    );
+    assert.deepEqual(targeted, []);
+    assert.match(targetedReport.warnings[0] ?? "", /BASE_IGNORE/);
+    assert.match(targetedReport.warnings[0] ?? "", /build/);
+    assert.match(targetedReport.warnings[0] ?? "", /files/);
+
+    const included = await readSource(
+      { type: "glob", pattern: "**/*", include_default_ignored: true },
+      { allowedRoot: root },
+    );
+    assert.deepEqual(
+      included.map((item) => item.id),
+      [".git/config", ".venv/pyvenv.cfg", "build/build.py", "dist/out.js", "src/a.ts"],
+    );
+  } finally {
     cleanup(root);
   }
 });

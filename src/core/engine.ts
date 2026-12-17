@@ -16,9 +16,21 @@ import {
   type BatchPlan,
   type BatcherItem,
 } from "./batcher.js";
-import { projectRoot, type AppConfig } from "./config.js";
+import {
+  configuredProviderNames,
+  projectRoot,
+  providerConfigFor,
+  providerEnvKey,
+  type AppConfig,
+} from "./config.js";
 import { isMediaPart, type ContentPart } from "./media.js";
-import { getModel, listModels as listRegistryModels, type ResolvedModel } from "./registry.js";
+import {
+  MODEL_REGISTRY,
+  getModel,
+  listModels as listRegistryModels,
+  providerSupportsModel,
+  type ResolvedModel,
+} from "./registry.js";
 import {
   sourceSchema,
   validateRubric,
@@ -32,6 +44,7 @@ import {
   readSource,
   resolveInsideRoot,
   type SourceItem,
+  type SourceReadReport,
 } from "./sources.js";
 import {
   aggregateRun,
@@ -40,6 +53,7 @@ import {
   inspectRun,
   type AggregateResult,
   type AnswerView,
+  type CompactFilterResult,
   type CompareResult,
   type FilterResult,
   type InspectResult,
@@ -60,6 +74,7 @@ export type EngineErrorCode =
   | "invalid_source"
   | "invalid_request"
   | "provider_required"
+  | "provider_not_configured"
   | "provider_mismatch"
   | "unsupported_media_for_provider";
 
@@ -151,18 +166,21 @@ export interface DecisionQueryInput {
   sort_by?: SortSpec;
   limit?: number;
   offset?: number;
+  compact?: boolean;
+  questions?: string[];
   item_ids?: string[];
   context_window?: number;
   projection?: Projection;
 }
 
 export type QueryRunOutput =
-  | { action: "filter"; result: FilterResult }
+  | { action: "filter"; result: FilterResult | CompactFilterResult }
   | { action: "aggregate"; result: AggregateResult }
   | { action: "inspect"; result: InspectResult }
   | { action: "compare"; result: CompareResult };
 
 export interface ModelPassportView {
+  provider: ProviderName;
   alias: ModelAlias;
   provider_model_id: string;
   context_window: number;
@@ -175,6 +193,7 @@ export interface ModelPassportView {
 export interface ModelsOutput {
   active_provider: ProviderName;
   default_model: ModelAlias;
+  configured_providers: ProviderName[];
   models: ModelPassportView[];
   presets: string[];
 }
@@ -182,6 +201,8 @@ export interface ModelsOutput {
 export interface DecisionEngineOptions {
   config: AppConfig;
   provider?: DecisionProvider;
+  /** Ленивый резолвер пула провайдеров (MCP); вызывается только для живого вызова. */
+  resolveProvider?: (provider: ProviderName) => DecisionProvider;
   /** Внешнее хранилище (тесты); иначе открывается по `config.dbPath`. */
   store?: RunStore;
   now?: () => Date;
@@ -349,6 +370,9 @@ async function forEachWithConcurrency<T>(
 export class DecisionEngine {
   private readonly config: AppConfig;
   private readonly provider: DecisionProvider | undefined;
+  private readonly resolveProvider:
+    | ((provider: ProviderName) => DecisionProvider)
+    | undefined;
   private readonly now: () => Date;
   private readonly runIdSuffix: () => string;
   private store: RunStore | null;
@@ -357,6 +381,7 @@ export class DecisionEngine {
   constructor(options: DecisionEngineOptions) {
     this.config = options.config;
     this.provider = options.provider;
+    this.resolveProvider = options.resolveProvider;
     this.now = options.now ?? (() => new Date());
     this.runIdSuffix =
       options.runIdSuffix ?? (() => Math.random().toString(16).slice(2, 6).padEnd(4, "0"));
@@ -375,26 +400,90 @@ export class DecisionEngine {
     return this.store;
   }
 
-  private requireProvider(): DecisionProvider {
-    if (this.provider === undefined) {
+  private requireProvider(providerName: ProviderName): DecisionProvider {
+    if (this.resolveProvider !== undefined) {
+      return this.resolveProvider(providerName);
+    }
+    if (providerName === this.config.provider.name && this.provider !== undefined) {
+      return this.provider;
+    }
+    if (providerName !== this.config.provider.name) {
       throw new EngineError(
         "provider_required",
-        "Для живого прогона нужен DecisionProvider",
+        `Для провайдера ${providerName} не передан DecisionProvider`,
       );
     }
-    return this.provider;
+    throw new EngineError(
+      "provider_required",
+      "Для живого прогона нужен DecisionProvider",
+    );
+  }
+
+  private resolveProviderAndModel(input: RunDecisionInput): {
+    providerName: ProviderName;
+    model: ResolvedModel;
+  } {
+    const defaultProvider = this.config.provider.name;
+    const configured = configuredProviderNames(this.config);
+    const modelAlias = input.model ?? this.config.defaultModel;
+    if (MODEL_REGISTRY[modelAlias] === undefined) {
+      throw new EngineError("invalid_request", `Неизвестная модель: ${String(modelAlias)}`);
+    }
+
+    if (input.provider !== undefined) {
+      const requested = input.provider;
+      if (providerConfigFor(this.config, requested) === undefined) {
+        // Старые ручные конфиги без карты providers сохраняют прежний
+        // provider_mismatch; реальный конфиг из env даёт явную подсказку ключа.
+        if (this.config.providers === undefined && requested !== defaultProvider) {
+          throw new EngineError(
+            "provider_mismatch",
+            `Движок настроен на провайдера ${defaultProvider}, а запрошен ${requested}`,
+          );
+        }
+        throw new EngineError(
+          "provider_not_configured",
+          `Провайдер ${requested} не настроен: задайте ${providerEnvKey(requested)} в .env.`,
+        );
+      }
+      if (!providerSupportsModel(modelAlias, requested)) {
+        throw new EngineError(
+          "provider_mismatch",
+          `Модель ${modelAlias} не поддерживается провайдером ${requested}.`,
+        );
+      }
+      return {
+        providerName: requested,
+        model: getModel(modelAlias, requested),
+      };
+    }
+
+    if (!providerSupportsModel(modelAlias, defaultProvider)) {
+      const alternatives = configured.filter(
+        (provider) =>
+          provider !== defaultProvider && providerSupportsModel(modelAlias, provider),
+      );
+      if (alternatives.length === 1) {
+        const alternative = alternatives[0];
+        throw new EngineError(
+          "provider_mismatch",
+          `Модель ${modelAlias} не поддерживается провайдером ${defaultProvider}; передайте provider: "${alternative}" (ключ ${providerEnvKey(alternative)} настроен).`,
+        );
+      }
+      throw new EngineError(
+        "provider_mismatch",
+        `Модель ${modelAlias} не поддерживается провайдером ${defaultProvider}.`,
+      );
+    }
+    return {
+      providerName: defaultProvider,
+      model: getModel(modelAlias, defaultProvider),
+    };
   }
 
   async runDecision(input: RunDecisionInput): Promise<RunDecisionOutput> {
-    if (input.provider !== undefined && input.provider !== this.config.provider.name) {
-      throw new EngineError(
-        "provider_mismatch",
-        `Движок настроен на провайдера ${this.config.provider.name}, а запрошен ${input.provider}`,
-      );
-    }
-
     const modelAlias = input.model ?? this.config.defaultModel;
-    const model = getModel(modelAlias, this.config.provider.name);
+    const { providerName, model } = this.resolveProviderAndModel(input);
     const scope = input.scope ?? "per_item";
     if (scope !== "per_item" && scope !== "whole") {
       throw new EngineError("invalid_request", `Неизвестный scope: ${String(scope)}`);
@@ -406,7 +495,7 @@ export class DecisionEngine {
     if (source.type === "media" && !model.supportsMedia) {
       throw new EngineError(
         "unsupported_media_for_provider",
-        `Модель ${modelAlias} (${model.modelId}) у провайдера ${this.config.provider.name} не поддерживает медиа-источник (supportsMedia=false)`,
+        `Модель ${modelAlias} (${model.modelId}) у провайдера ${providerName} не поддерживает медиа-источник (supportsMedia=false)`,
       );
     }
     const validation = validateRubric(loadRubric(input.rubric), { model: modelAlias });
@@ -419,13 +508,17 @@ export class DecisionEngine {
     const rubric = validation.rubric;
 
     // Живой прогон без провайдера должен падать до чтения источника.
-    const liveProvider = input.dry_run === true ? null : this.requireProvider();
+    const liveProvider =
+      input.dry_run === true ? null : this.requireProvider(providerName);
 
+    const sourceReport: SourceReadReport = { warnings: [], itemsSkipped: 0 };
     const sourceItems = await readSource(source, {
       allowedRoot: this.config.allowedRoot,
       // from_run читает родительский прогон; для остальных типов хранилище не нужно.
       store: source.type === "from_run" ? this.getStore() : undefined,
+      report: sourceReport,
     });
+    const sourceSkipped = sourceReport.itemsSkipped;
 
     const batcherItems: BatcherItem[] =
       sourceItems.length === 0
@@ -451,6 +544,7 @@ export class DecisionEngine {
     const warnings = validation.warnings.map(
       (warning) => `${warning.path}: ${warning.message}`,
     );
+    warnings.push(...sourceReport.warnings);
     for (const skipped of plan.skipped) {
       warnings.push(
         `Элемент ${skipped.itemId} не помещается в окно модели (${skipped.estimatedTokens} токенов) и будет пропущен.`,
@@ -462,18 +556,21 @@ export class DecisionEngine {
       RETURN_TOP_MAX,
     );
 
+    const total = batcherItems.length + sourceSkipped;
+    const skippedTotal = plan.skipped.length + sourceSkipped;
+
     if (input.dry_run === true) {
       return {
         run_id: null,
         status: "dry_run",
         dry_run: true,
-        provider: this.config.provider.name,
+        provider: providerName,
         model_alias: modelAlias,
         model_id: model.modelId,
         stats: {
-          items_total: batcherItems.length,
+          items_total: total,
           items_processed: 0,
-          items_skipped: plan.skipped.length,
+          items_skipped: skippedTotal,
           items_blocked: 0,
           batches_total: plan.batches.length,
           input_tokens: 0,
@@ -489,7 +586,7 @@ export class DecisionEngine {
           batches: plan.batches.length,
           estimated_tokens: plan.estimatedTokens,
           questions_per_item: plan.questionsPerItem,
-          items_skipped: plan.skipped.length,
+          items_skipped: skippedTotal,
         },
       };
     }
@@ -550,14 +647,14 @@ export class DecisionEngine {
     store.createRun({
       runId,
       createdAt: this.now().toISOString(),
-      provider: this.config.provider.name,
+      provider: providerName,
       modelAlias,
       modelId: model.modelId,
       scope,
       sourceJson: JSON.stringify(source),
       rubricJson: JSON.stringify(rubric),
       parentRunId,
-      itemsTotal: batcherItems.length,
+      itemsTotal: total,
     });
     store.addItems(runId, storeItems);
 
@@ -708,7 +805,6 @@ export class DecisionEngine {
       noteProblem(`execution: internal_error: ${(error as Error).message}`);
     }
 
-    const total = batcherItems.length;
     const counts = countStatuses();
     const cleanRun = counts.processed === total && failureMessages.length === 0;
     const status: RunStatus = cleanRun
@@ -722,7 +818,7 @@ export class DecisionEngine {
     store.finishRun(runId, {
       status,
       itemsProcessed: counts.processed,
-      itemsSkipped: counts.skipped,
+      itemsSkipped: counts.skipped + sourceSkipped,
       itemsBlocked: counts.blocked,
       batchesTotal,
       inputTokens: usage.inputTokens,
@@ -748,13 +844,13 @@ export class DecisionEngine {
       run_id: runId,
       status,
       dry_run: false,
-      provider: this.config.provider.name,
+      provider: providerName,
       model_alias: modelAlias,
       model_id: model.modelId,
       stats: {
         items_total: total,
         items_processed: counts.processed,
-        items_skipped: counts.skipped,
+        items_skipped: counts.skipped + sourceSkipped,
         items_blocked: counts.blocked,
         batches_total: batchesTotal,
         input_tokens: usage.inputTokens,
@@ -773,6 +869,13 @@ export class DecisionEngine {
     };
   }
 
+  async queryRun(
+    input: DecisionQueryInput & { action: "filter"; compact: true },
+  ): Promise<{ action: "filter"; result: CompactFilterResult }>;
+  async queryRun(
+    input: DecisionQueryInput & { action: "filter"; compact?: false },
+  ): Promise<{ action: "filter"; result: FilterResult }>;
+  async queryRun(input: DecisionQueryInput): Promise<QueryRunOutput>;
   async queryRun(input: DecisionQueryInput): Promise<QueryRunOutput> {
     const store = this.getStore();
     switch (input.action) {
@@ -785,6 +888,8 @@ export class DecisionEngine {
             sortBy: input.sort_by,
             limit: input.limit,
             offset: input.offset,
+            compact: input.compact,
+            questions: input.questions,
           }),
         };
       case "aggregate":
@@ -839,17 +944,22 @@ export class DecisionEngine {
   }
 
   listModels(): ModelsOutput {
-    const models: ModelPassportView[] = listRegistryModels(
-      this.config.provider.name,
-    ).map((model: ResolvedModel) => ({
-      alias: model.alias,
-      provider_model_id: model.modelId,
-      context_window: model.contextWindow,
-      max_questions_per_request: model.maxQuestionsPerRequest,
-      max_score_levels: model.maxScoreLevels,
-      supports_media: model.supportsMedia,
-      recommended_for: model.recommendedFor,
-    }));
+    const configured = configuredProviderNames(this.config);
+    const models: ModelPassportView[] = [];
+    for (const provider of configured) {
+      for (const model of listRegistryModels(provider)) {
+        models.push({
+          provider,
+          alias: model.alias,
+          provider_model_id: model.modelId,
+          context_window: model.contextWindow,
+          max_questions_per_request: model.maxQuestionsPerRequest,
+          max_score_levels: model.maxScoreLevels,
+          supports_media: model.supportsMedia,
+          recommended_for: model.recommendedFor,
+        });
+      }
+    }
 
     let presets: string[] = [];
     try {
@@ -864,6 +974,7 @@ export class DecisionEngine {
     return {
       active_provider: this.config.provider.name,
       default_model: this.config.defaultModel,
+      configured_providers: configured,
       models,
       presets,
     };

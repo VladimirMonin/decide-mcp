@@ -335,6 +335,7 @@ export type FilterExpr = z.infer<typeof filterExprSchema>;
 export const SOURCE_TYPES = [
   "text",
   "file",
+  "files",
   "glob",
   "jsonl",
   "from_run",
@@ -360,6 +361,10 @@ export type PdfLayer = (typeof PDF_LAYERS)[number];
 export const PROJECTIONS = ["raw", "skeleton", "full"] as const;
 export type Projection = (typeof PROJECTIONS)[number];
 
+/** Формат JSONL: автоопределение Pi v3 или принудительный выбор парсера. */
+export const JSONL_FORMATS = ["auto", "generic", "pi_session_v3"] as const;
+export type JsonlFormat = (typeof JSONL_FORMATS)[number];
+
 export const textSourceSchema = z.strictObject({
   type: z.literal("text"),
   items: z
@@ -380,10 +385,17 @@ export const fileSourceSchema = z.strictObject({
   max_lines: z.number().int().positive().optional(),
 });
 
+export const filesSourceSchema = z.strictObject({
+  type: z.literal("files"),
+  paths: z.array(z.string().trim().min(1)).min(1),
+});
+
 export const globSourceSchema = z.strictObject({
   type: z.literal("glob"),
   pattern: z.string().trim().min(1),
   ignore: z.array(z.string().trim().min(1)).optional(),
+  /** Включать пути из BASE_IGNORE (.git, node_modules, dist, build, .venv, *.lock). */
+  include_default_ignored: z.boolean().optional(),
   max_files: z.number().int().positive().optional(),
 });
 
@@ -391,6 +403,8 @@ export const jsonlSourceSchema = z.strictObject({
   type: z.literal("jsonl"),
   path: z.string().trim().min(1),
   id_field: z.string().trim().min(1).optional(),
+  /** `auto` (по умолчанию) определяет Pi v3 по структуре строк. */
+  jsonl_format: z.enum(JSONL_FORMATS).optional(),
   projection: z.enum(PROJECTIONS).optional(),
   prefilter_tags: z.boolean().optional(),
   limit: z.number().int().positive().optional(),
@@ -580,6 +594,7 @@ export const mediaSourceSchema = z
 
 export type TextSource = z.infer<typeof textSourceSchema>;
 export type FileSource = z.infer<typeof fileSourceSchema>;
+export type FilesSource = z.infer<typeof filesSourceSchema>;
 export type GlobSource = z.infer<typeof globSourceSchema>;
 export type JsonlSource = z.infer<typeof jsonlSourceSchema>;
 export type FromRunSource = z.infer<typeof fromRunSourceSchema>;
@@ -588,6 +603,7 @@ export type MediaSource = z.infer<typeof mediaSourceSchema>;
 export const sourceSchema = z.discriminatedUnion("type", [
   textSourceSchema,
   fileSourceSchema,
+  filesSourceSchema,
   globSourceSchema,
   jsonlSourceSchema,
   fromRunSourceSchema,

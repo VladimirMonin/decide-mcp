@@ -32,6 +32,15 @@ export class ConfigError extends Error {
   override readonly name = "ConfigError";
 }
 
+export const PROVIDER_ENV_KEYS: Record<
+  ProviderName,
+  "POLZA_API_KEY" | "OPENROUTER_API_KEY" | "GEMINI_API_KEY"
+> = {
+  polza: "POLZA_API_KEY",
+  openrouter: "OPENROUTER_API_KEY",
+  google: "GEMINI_API_KEY",
+};
+
 export interface ProviderConfig {
   name: ProviderName;
   apiKey: string;
@@ -42,6 +51,11 @@ export interface ProviderConfig {
 
 export interface AppConfig {
   provider: ProviderConfig;
+  /**
+   * Все провайдеры, для которых в env есть API-ключ. Активный `provider`
+   * всегда входит в карту; в ручных тестовых конфигах карта может отсутствовать.
+   */
+  providers?: Partial<Record<ProviderName, ProviderConfig>>;
   defaultModel: ModelAlias;
   dbPath: string;
   allowedRoot: string;
@@ -73,6 +87,55 @@ function joinUrl(baseUrl: string, suffix: string): string {
   return new URL(suffix, normalized).toString();
 }
 
+interface ParsedEnvData {
+  DECIDE_PROVIDER: ProviderName;
+  POLZA_API_KEY?: string;
+  OPENROUTER_API_KEY?: string;
+  GEMINI_API_KEY?: string;
+  POLZA_BASE_URL: string;
+  OPENROUTER_BASE_URL: string;
+  GEMINI_BASE_URL: string;
+  DECIDE_DEFAULT_MODEL: ModelAlias;
+  DECIDE_DB_PATH: string;
+  DECIDE_ALLOWED_ROOT: string;
+  DECIDE_MAX_CONCURRENCY: number;
+  DECIDE_TIMEOUT_MS: number;
+}
+
+function buildProviderConfig(
+  providerName: ProviderName,
+  data: ParsedEnvData,
+): ProviderConfig | undefined {
+  let apiKey: string | undefined;
+  let baseUrl: string;
+  let decisionsUrl: string;
+  let catalogUrl: string;
+
+  switch (providerName) {
+    case "polza":
+      apiKey = data.POLZA_API_KEY;
+      baseUrl = data.POLZA_BASE_URL;
+      decisionsUrl = joinUrl(baseUrl, "systemone");
+      catalogUrl = joinUrl(baseUrl, "models/catalog");
+      break;
+    case "openrouter":
+      apiKey = data.OPENROUTER_API_KEY;
+      baseUrl = data.OPENROUTER_BASE_URL;
+      decisionsUrl = joinUrl(baseUrl, "systemone");
+      catalogUrl = joinUrl(baseUrl, "models?output_modalities=decisions");
+      break;
+    case "google":
+      apiKey = data.GEMINI_API_KEY;
+      baseUrl = data.GEMINI_BASE_URL;
+      decisionsUrl = joinUrl(baseUrl, "v1beta/decisions");
+      catalogUrl = joinUrl(baseUrl, "v1beta/models");
+      break;
+  }
+
+  if (!apiKey) return undefined;
+  return { name: providerName, apiKey, baseUrl, decisionsUrl, catalogUrl };
+}
+
 export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
   const parsed = rawConfigSchema.safeParse(env);
   if (!parsed.success) {
@@ -81,57 +144,57 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
 
   const data = parsed.data;
   const providerName = data.DECIDE_PROVIDER;
-
-  let apiKey: string | undefined;
-  let keyName: "POLZA_API_KEY" | "OPENROUTER_API_KEY" | "GEMINI_API_KEY";
-  let baseUrl: string;
-  let decisionsUrl: string;
-  let catalogUrl: string;
-
-  switch (providerName) {
-    case "polza":
-      apiKey = data.POLZA_API_KEY;
-      keyName = "POLZA_API_KEY";
-      baseUrl = data.POLZA_BASE_URL;
-      decisionsUrl = joinUrl(baseUrl, "systemone");
-      catalogUrl = joinUrl(baseUrl, "models/catalog");
-      break;
-    case "openrouter":
-      apiKey = data.OPENROUTER_API_KEY;
-      keyName = "OPENROUTER_API_KEY";
-      baseUrl = data.OPENROUTER_BASE_URL;
-      decisionsUrl = joinUrl(baseUrl, "systemone");
-      catalogUrl = joinUrl(baseUrl, "models?output_modalities=decisions");
-      break;
-    case "google":
-      apiKey = data.GEMINI_API_KEY;
-      keyName = "GEMINI_API_KEY";
-      baseUrl = data.GEMINI_BASE_URL;
-      decisionsUrl = joinUrl(baseUrl, "v1beta/decisions");
-      catalogUrl = joinUrl(baseUrl, "v1beta/models");
-      break;
+  const providers: Partial<Record<ProviderName, ProviderConfig>> = {};
+  for (const name of PROVIDER_NAMES) {
+    const providerConfig = buildProviderConfig(name, data);
+    if (providerConfig !== undefined) providers[name] = providerConfig;
   }
 
-  if (!apiKey) {
+  const active = providers[providerName];
+  if (active === undefined) {
     throw new ConfigError(
-      `Для DECIDE_PROVIDER=${providerName} не задан ${keyName}. Добавьте ключ в .env.`,
+      `Для DECIDE_PROVIDER=${providerName} не задан ${PROVIDER_ENV_KEYS[providerName]}. Добавьте ключ в .env.`,
     );
   }
 
   return {
-    provider: {
-      name: providerName,
-      apiKey,
-      baseUrl,
-      decisionsUrl,
-      catalogUrl,
-    },
+    provider: active,
+    providers,
     defaultModel: data.DECIDE_DEFAULT_MODEL,
     dbPath: data.DECIDE_DB_PATH,
     allowedRoot: data.DECIDE_ALLOWED_ROOT,
     maxConcurrency: data.DECIDE_MAX_CONCURRENCY,
     timeoutMs: data.DECIDE_TIMEOUT_MS,
   };
+}
+
+/** Конфиг провайдера из карты или активного `provider`; `undefined`, если ключа нет. */
+export function providerConfigFor(
+  config: AppConfig,
+  provider: ProviderName,
+): ProviderConfig | undefined {
+  const fromMap = config.providers?.[provider];
+  if (fromMap !== undefined) return fromMap;
+  if (config.provider.name === provider) return config.provider;
+  return undefined;
+}
+
+/** Провайдеры, у которых есть конфиг/API-ключ (для `decide_models` и подсказок). */
+export function configuredProviderNames(config: AppConfig): ProviderName[] {
+  const found = new Set<ProviderName>();
+  if (config.providers !== undefined) {
+    for (const name of PROVIDER_NAMES) {
+      if (config.providers[name] !== undefined) found.add(name);
+    }
+  }
+  if (providerConfigFor(config, config.provider.name) !== undefined) {
+    found.add(config.provider.name);
+  }
+  return PROVIDER_NAMES.filter((name) => found.has(name));
+}
+
+export function providerEnvKey(provider: ProviderName): string {
+  return PROVIDER_ENV_KEYS[provider];
 }
 
 /** Summary without the API key; safe to print and log. */

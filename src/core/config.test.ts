@@ -134,3 +134,21 @@ test("google: сводка конфигурации не содержит GEMINI
   assert.equal(summary.includes("apiKey"), false);
   assert.match(summary, /"provider":"google"/);
 });
+
+test("parseConfig собирает провайдеров с ключами в providers", () => {
+  const config = parseConfig({
+    DECIDE_PROVIDER: "google",
+    GEMINI_API_KEY: "gem_test",
+    POLZA_API_KEY: "pza_test",
+    OPENROUTER_API_KEY: "sk-or-test",
+  });
+  assert.equal(config.provider.name, "google");
+  assert.deepEqual(Object.keys(config.providers ?? {}).sort(), [
+    "google",
+    "openrouter",
+    "polza",
+  ]);
+  assert.equal(config.providers?.polza?.name, "polza");
+  assert.equal(config.providers?.openrouter?.name, "openrouter");
+  assert.equal(config.providers?.google?.name, "google");
+});
