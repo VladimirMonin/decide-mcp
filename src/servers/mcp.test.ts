@@ -13,6 +13,7 @@ import {
   createDecideServer,
   ProviderPool,
   SERVER_NAME,
+  SERVER_VERSION,
 } from "./mcp.js";
 import { parseConfig, type AppConfig } from "../core/config.js";
 import { GoogleDecisionsProvider } from "../core/providers/google.js";
@@ -942,9 +943,10 @@ test("stdio-сервер пишет в stdout только кадры JSON-RPC",
     );
     const initLine = await reader.waitFor((line) => jsonRpcId(line) === 1);
     const init = JSON.parse(initLine) as {
-      result?: { serverInfo?: { name?: string } };
+      result?: { serverInfo?: { name?: string; version?: string } };
     };
     assert.equal(init.result?.serverInfo?.name, SERVER_NAME);
+    assert.equal(init.result?.serverInfo?.version, SERVER_VERSION);
 
     child.stdin.write(
       `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
