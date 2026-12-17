@@ -7,6 +7,8 @@
 * **Polza AI** — протокол System One `POST /api/v1/systemone` (для `gemini2` пока текст, `supportsMedia: false` до живого probe);
 * **OpenRouter** — протокол System One и мультимодальный `state` для `gemini2` (живой probe медиа пока NOT RUN).
 
+Один MCP-сервер может работать сразу с несколькими шлюзами: адаптеры создаются лениво по ключам из `.env`, а `provider` в `decide_run` переключает шлюз в той же сессии.
+
 Главная идея архитектуры: **данные с диска не проходят через контекст основного агента**. Агент передаёт путь к файлам (или `run_id` прошлого прогона), имя модели и JSON-рубрику. Ядро само читает данные, режет их на безопасные батчи, запрашивает decision-модель, сохраняет сырые вероятности в локальный файл SQLite и возвращает агенту только короткую сводку и топ находок.
 
 ---
@@ -43,9 +45,11 @@ decide-core/
 │   │       ├── systemone.ts           # Polza AI и OpenRouter
 │   │       └── google.ts              # GoogleDecisionsProvider (v1beta + Files API)
 │   ├── servers/
-│   │   └── mcp.ts                     # stdio MCP-сервер (3 инструмента)
+│   │   └── mcp.ts                     # stdio MCP-сервер (3 инструмента, ленивый ProviderPool)
 │   └── cli/
 │       └── smoke.ts                   # Шаг 0: каталог и живые ответы моделей
+├── skills/
+│   └── decide-core/SKILL.md           # Основной навык агента для decide-core/decide-mcp
 ├── fixtures/                          # Сырые ответы Шага 0 (синтетические данные)
 ├── docs/
 │   ├── README.md                      # Навигация по документации
@@ -74,7 +78,7 @@ decide-core/
     └── agent_funnel_stage3.json       # Этап 3 воронки: кластеризация первопричин
 ```
 
-**Состояние на 2026-12-16:** ядро, MCP-сервер, `SystemOneProvider`, `GoogleDecisionsProvider`, `gemini2`, источник `media`/`ContentPart[]`, медиа-токенизатор и медиа-батчинг реализованы — `npm run build` (exit 0), `npm test` (190/190 pass), живой E2E через `DecisionEngine` (`google`/`gemini2`: изображение, аудио, видео через Files API) пройден. Формат провайдера и расхождения — в [отчёте Шага 0 Polza](docs/verification/step0-smoke-2026-11-22.md) и [отчёте Шага 0 Gemini Decision 2](docs/verification/step0-gemini-d2-2026-12-16.md). Открытые live-проверки: OpenRouter-медиа (нет ключа), PDF и высокие `resolution` на Google.
+**Состояние на 2026-12-17:** ядро, MCP-сервер с ленивым пулом провайдеров, `SystemOneProvider`, `GoogleDecisionsProvider`, `gemini2`, источник `media`/`ContentPart[]`, нативный Pi v3 JSONL, источник `files`, компактный `filter` и TARGET-маркеры `from_run` реализованы — `npm run build` (exit 0), `npm test` (202/202 pass), живой E2E через `DecisionEngine` (`google`/`gemini2`: изображение, аудио, видео через Files API) пройден. Формат провайдера и расхождения — в [отчёте Шага 0 Polza](docs/verification/step0-smoke-2026-11-22.md) и [отчёте Шага 0 Gemini Decision 2](docs/verification/step0-gemini-d2-2026-12-16.md). Открытые live-проверки: OpenRouter-медиа (нет ключа), PDF и высокие `resolution` на Google.
 
 ---
 
@@ -123,7 +127,7 @@ DECIDE_MAX_CONCURRENCY=4
 DECIDE_TIMEOUT_MS=30000
 ```
 
-Для нативного Google используйте `DECIDE_PROVIDER=google`, `GEMINI_API_KEY` и (опционально) `GEMINI_BASE_URL`; ключ `GEMINI_API_KEY` обязателен только для активного провайдера `google`.
+Для нативного Google используйте `DECIDE_PROVIDER=google`, `GEMINI_API_KEY` и (опционально) `GEMINI_BASE_URL`; ключ `GEMINI_API_KEY` обязателен только для активного провайдера `google`. В одном `.env` можно держать ключи нескольких шлюзов: MCP-сервер создаст адаптер для явно выбранного `provider` по его ключу (`POLZA_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`), а без ключа вернёт `provider_not_configured` с именем нужной переменной.
 
 ---
 
@@ -174,7 +178,7 @@ npm run start:mcp
 }
 ```
 
-Для Polza AI или OpenRouter замените `DECIDE_PROVIDER`, ключ (`POLZA_API_KEY` / `OPENROUTER_API_KEY`) и при необходимости `DECIDE_DEFAULT_MODEL` (`jev` и др.).
+Для Polza AI или OpenRouter замените `DECIDE_PROVIDER`, ключ (`POLZA_API_KEY` / `OPENROUTER_API_KEY`) и при необходимости `DECIDE_DEFAULT_MODEL` (`jev` и др.). Если в `.env` задано несколько ключей, в одном MCP-сеансе можно передавать `provider: "google" | "polza" | "openrouter"` в `decide_run`; `decide_models` покажет `configured_providers` и модели всех настроенных шлюзов с полем `provider`. Без `provider` действует `DECIDE_PROVIDER`; при несовместимой модели движок не переключает шлюз молча, а возвращает `provider_mismatch` с подсказкой `provider`.
 
 ---
 
@@ -252,6 +256,15 @@ npm run start:mcp
   "dry_run": false
 }
 ```
+
+---
+
+## Источники и компактный `decide_query`
+
+* **Pi v3 JSONL нативно:** `source: { "type": "jsonl", "path": "sessions/a.jsonl" }` сам определяет формат Pi v3 (или задайте `jsonl_format: "pi_session_v3" | "generic"`); `thinking`, `toolCall`, `toolResult` и `text` разворачиваются в шаги, служебные строки пропускаются, inline-картинки/base64 заменяются `[image omitted]`, `skeleton`/`full` и `prefilter_tags` работают штатно.
+* **`source: { "type": "files", "paths": [...] }`** берёт явный список файлов (включая `build/`) без `BASE_IGNORE`, проверяет пути через `DECIDE_ALLOWED_ROOT`, дедуплицирует; бинарники/отсутствующие файлы дают `warnings` и `items_skipped`. `glob` по-прежнему скрывает `BASE_IGNORE`-каталоги, но предупреждает об этом в `warnings` (включая `dry_run`); `include_default_ignored: true` отключает базовый ignore.
+* **Компактный `filter`:** `decide_query` с `action: "filter"`, `compact: true` и `questions: [...]` возвращает `total`, `returned` и `items: [{ item_id, status, values }]` с плоскими `prob`/`score`/`choice` вместо тяжёлого JSON с `preview`/`probabilities`.
+* **`from_run` с `context_window > 0`:** целевой шаг помечен `=== TARGET ITEM [<id>] (EVALUATE THIS ITEM) ===`, соседи — `--- CONTEXT BEFORE/AFTER [<id>] ---`; вопросы вешаются только на цель (см. `rubrics/agent_funnel_stage2.json`).
 
 ---
 

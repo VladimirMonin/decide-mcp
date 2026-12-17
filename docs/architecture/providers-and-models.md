@@ -37,6 +37,8 @@ export interface DecisionProvider {
 
 Текстовые шлюзы **Polza AI** и **OpenRouter** обслуживает **`SystemOneProvider`**, параметризованный профилем шлюза; для OpenRouter он расширяется мультимодальным массивом `state`. Нативный **Google AI Studio Decisions API** обслуживает отдельный **`GoogleDecisionsProvider`**. Ядро передаёт адаптерам `ContentPart[]` с путями/метаданными без base64; адаптер сам читает файл на границе сети и выбирает inline base64 или Files API.
 
+**Мультипровайдерный MCP и выбор шлюза.** MCP-сервер (`src/servers/mcp.ts`) держит ленивый `ProviderPool` — `Map<ProviderName, DecisionProvider>` для одной сессии: адаптер создаётся при первом живом вызове этого шлюза и переиспользуется дальше. Явный `provider` в `decide_run` выбирает шлюз по ключу из `.env` (`POLZA_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`); если ключа нет, возвращается `provider_not_configured` с именем переменной (без значения ключа). Без `provider` действует `DECIDE_PROVIDER`. Если `model` не поддерживается дефолтным шлюзом, движок не переключает шлюз молча: это `provider_mismatch`; если ровно один другой настроенный шлюз поддерживает модель, сообщение содержит подсказку передать `provider: "<alt>"`. `decide_models` возвращает `configured_providers` и записи всех настроенных шлюзов с полем `provider`; `provider_mismatch` возникает только когда запрошенная модель действительно не поддерживается выбранным шлюзом.
+
 ---
 
 ## 2. Сравнение и совместимость Polza AI, OpenRouter и Google AI Studio

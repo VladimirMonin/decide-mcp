@@ -92,6 +92,7 @@ export interface BoxQuestion {
 export type Source =
   | TextSource
   | FileSource
+  | FilesSource
   | GlobSource
   | JsonlSource
   | FromRunSource
@@ -111,10 +112,18 @@ export interface FileSource {
   max_lines?: number;
 }
 
+export interface FilesSource {
+  type: "files";
+  /** Явный список файлов; каждый проверяется resolveInsideRoot + realpath. */
+  paths: string[];
+}
+
 export interface GlobSource {
   type: "glob";
   pattern: string;              // например, "src/**/*.ts"
-  ignore?: string[];            // дополняет базовый список (.git, node_modules, dist)
+  ignore?: string[];            // дополняет базовый список (.git, node_modules, dist, build, .venv, *.lock)
+  /** Включать пути из BASE_IGNORE; по умолчанию false. Бинарники всё равно не читаются. */
+  include_default_ignored?: boolean;
   max_files?: number;           // страховка по умолчанию: 500
 }
 
@@ -123,9 +132,11 @@ export interface JsonlSource {
   path: string;
   /** Имя поля для стабильного item_id (если не указано — line_0001, line_0002...) */
   id_field?: string;
+  /** "auto" (по умолчанию) определяет Pi v3 по структуре строк. */
+  jsonl_format?: "auto" | "generic" | "pi_session_v3";
   /**
    * Проекция для сжатия длинных агентских сессий:
-   * - "raw": исходная JSON-строка целиком
+   * - "raw": исходная JSON-строка целиком (для Pi v3 — компактный санитизированный JSON шага)
    * - "skeleton": step_id, роль, запрос/ответ, tool_name, аргументы, статус,
    *   метаданные reasoning (длина + первые/последние предложения + маркеры разворотов)
    * - "full": полный текст включая полное поле reasoning и выводы инструментов
@@ -145,7 +156,9 @@ export interface FromRunSource {
   /**
    * Подтянуть по N соседних элементов до и после каждого отобранного
    * (по seq_index). Пересекающиеся окна склеиваются в непрерывный эпизод,
-   * но вопросы вешаются строго на целевые item_id.
+   * но вопросы вешаются строго на целевые item_id. В тексте эпизода цель
+   * выделена маркером `=== TARGET ITEM [<id>] (EVALUATE THIS ITEM) ===`,
+   * соседи — `--- CONTEXT BEFORE/AFTER [<id>] ---`.
    */
   context_window?: number;
   /** Проекция при догрузке исходных данных из файла (например, "full" на Этапе 2) */
@@ -181,6 +194,11 @@ export interface MediaSource {
   pages?: { start?: number; end?: number };
 }
 ```
+
+### Правила `files`, `glob` и Pi v3 JSONL
+* **`files`** — явный список текстовых файлов. Каждый путь проверяется `resolveInsideRoot` (лексически и через `realpath`); выход за `DECIDE_ALLOWED_ROOT` даёт `path_outside_root` и не маскируется предупреждением. Дубликаты после нормализации дедуплицируются, `item_id` — относительный путь от `allowedRoot` с прямыми слэшами. Явно перечисленные файлы **не** отбрасываются `BASE_IGNORE` (включая `build/`). Отсутствующий/нечитаемый/бинарный файл не роняет прогон: в `warnings` попадает причина, `items_skipped` увеличивается, `items_total` включает пропущенный явный файл.
+* **`glob`** по умолчанию применяет `BASE_IGNORE` (`**/.git/**`, `**/node_modules/**`, `**/dist/**`, `**/build/**`, `**/.venv/**`, `**/*.lock`) и бинарный фильтр по null-байтам. Если `BASE_IGNORE` отсекает совпадения (в том числе для шаблона `build/**`), в `warnings` (и в `dry_run`) добавляется предупреждение с количеством и причинами; предупреждение не увеличивает `items_skipped` (это отфильтрованные, а не перечисленные элементы). `include_default_ignored: true` отключает `BASE_IGNORE`, оставляя пользовательский `ignore` и бинарный фильтр.
+* **Pi v3 JSONL (`jsonl_format`)**. `auto` определяет формат по структуре строк (верхнеуровневые `type: "session"`/`"message"` с вложенным `message.content[]` или известные служебные типы); `generic` принудительно включает старый построчный парсер, `pi_session_v3` — новый. Служебные строки (`session`, `model_change`, `thinking_level_change`, `context_edit`, `compaction`, `branch_summary`, `label`, `custom*`) пропускаются до проекции и **не** считаются шагами и `items_skipped`; битые строки в Pi-режиме также пропускаются. `offset`/`limit` применяются к уже нормализованным шагам. Блоки `message.content[]` (`thinking`, `text`, `toolCall`, `toolResult`, `image`) дают шаги с полями `step_id`, `role`, `tool_name`, `text`, `thinking`, `tool_args`, `tool_result`, `is_error`; `toolResult` сопоставляется с `toolCall` по id и склеивается в тот же шаг (сиротский `toolResult` становится отдельным шагом). Все inline-картинки и `data:image/...;base64,...` вырезаются с заменой на `[image omitted]`; base64 не попадает в `parts`, `meta`, SQLite или сеть. `skeleton` даёт компактные поля + `prefilter_tags`, `full` — полные `thinking`/`tool_args`/`tool_result`, `raw` для Pi v3 — компактный санитизированный JSON шага. Плоский generic JSONL остаётся без изменений.
 
 ### Правила источника `media`
 * `path` и `paths` взаимоисключающие; должен быть задан ровно один. Все пути проходят ту же проверку `path.resolve` + `realpath`, что и текстовые источники; выход за `DECIDE_ALLOWED_ROOT` или symlink/junction наружу даёт `path_outside_root`.
@@ -323,7 +341,7 @@ export interface SourceItem {
 }
 ```
 * `model`: только алиас из `MODEL_REGISTRY` (`gemini` | `gemini2` | `ms` | `jev` | `luna`); необязателен — берётся `DECIDE_DEFAULT_MODEL`. Явный ID модели в MVP не принимается.
-* `provider`: опционально (`polza` | `openrouter` | `google`), по умолчанию из `DECIDE_PROVIDER`.
+* `provider`: опционально (`polza` | `openrouter` | `google`), по умолчанию из `DECIDE_PROVIDER`. MCP-сервер держит ленивый пул адаптеров по включённым API-ключам: явный `provider` берёт/создаёт адаптер из пула, отсутствие ключа даёт `provider_not_configured` с именем нужной env-переменной (без значения). Если `provider` не указан, а `model` не поддерживается дефолтным шлюзом, движок не переключает шлюз молча: возвращается `provider_mismatch` с подсказкой `provider: "<alt>"`, если ровно один другой настроенный шлюз поддерживает модель. `provider_mismatch` возникает только когда запрошенная модель реально не поддерживается выбранным шлюзом.
 * `scope`:
   * `"whole"` — все элементы источника склеиваются в один общий контекст, и вопросы рубрики задаются 1 раз к целому (например, аудит одного PR, сравнение набора файлов или пачка кадров). Для `source.type: "media"` это один медиафайл или пачка изображений-кадров в одном запросе + до лимита вопросов модели (у `gemini2` на Google — до 1000).
   * `"per_item"` — каждый элемент оценивается по всем вопросам рубрики. Если элементы помещаются вместе в общий `state` (как шаги одной сессии), движок упаковывает их в матрицу `N × M` с явными якорями `item_id` (экономия сетевых раундов и сохранение контекста соседних шагов); если элементы независимы и крупны (например, отдельные файлы кода), каждый файл оценивается в своём батче. Для медиа `per_item`: один файл = один батч для аудио/видео/PDF (подробнее — providers-and-models §4).
@@ -386,12 +404,32 @@ export interface SourceItem {
 Бесплатный просмотр, перефильтрация, агрегация и сравнение уже сохранённых прогонов в SQLite.
 
 **Режимы (`action`):**
-1. `"filter"` — вернуть список `item_id` и оценок по новому `FilterExpr` (с `sort_by`, `limit`, `offset`). Позволяет мгновенно подбирать пороги отсечения.
+1. `"filter"` — вернуть список `item_id` и оценок по новому `FilterExpr` (с `sort_by`, `limit`, `offset`). Дополнительно только для `filter`: `compact?: boolean` (по умолчанию false) и `questions?: string[]` (фильтр `question_id` в ответе). При `compact: true` возвращается `{ runId, total, returned, items }`, где `total` — все совпадения до `limit/offset`, `returned` — число возвращённых, а элемент содержит только `item_id`, `status` и плоскую карту `values: Record<string, number | string | null>` (`prob` для `bool`, `score` для `score`, `choice` для `choice`; у не-ok ответа — `null`). Без `compact` сохраняется прежний формат с `itemId`/`seqIndex`/`preview`/`answers`, но `questions` фильтрует карту `answers`. `compact`/`questions` для других `action` отклоняются `invalid_request`.
 2. `"aggregate"` — вернуть распределения по вопросам (гистограммы `score`/`prob`, счётчики категорий `choice`, доли статусов `safety_blocked` / `skipped_too_large`).
 3. `"inspect"` — вернуть полные исходные тексты (с диска или из кэша) для конкретного списка `item_ids` (максимум 20 за вызов) с опциональным `context_window: N`, чтобы агент-System-Two мог прочитать конкретные кейсы перед написанием правок. Для `media` возвращает `ContentPart[]` с путями и метаданными (`path`, `mimeType`, `bytes`, `resolution`, `fps`, `layers`, `pages`, `contentHash`) и короткий `preview`; бинарник не читается как UTF-8 и не кодируется в base64; изменившийся/пропавший файл даёт предупреждение.
 4. `"compare"` — сравнить два прогона (`run_id` и `compare_run_id`) по общим `item_id` и `question_id`: показать среднее расхождение, количество совпадений и самые контрастные элементы (для калибровки моделей или сравнения до/после правки промпта).
 
-**Пример вызова `decide_query`:**
+**Пример вызова `decide_query` (компактный срез):**
+```json
+{
+  "run_id": "run_20261122_221500_7f3a",
+  "action": "filter",
+  "compact": true,
+  "questions": ["problem_score", "bad_tool_call"],
+  "where": {
+    "logic": "and",
+    "conditions": [
+      { "question_id": "problem_score", "field": "score", "op": ">=", "value": 1.2 }
+    ]
+  },
+  "sort_by": { "question_id": "problem_score", "field": "score", "order": "desc" },
+  "limit": 20
+}
+```
+
+Ответ в компактном режиме: `{ "runId", "total", "returned", "items": [{ "item_id", "status", "values" }] }`.
+
+**Пример обычного вызова `decide_query`:**
 ```json
 {
   "run_id": "run_20261122_221500_7f3a",
@@ -414,13 +452,15 @@ export interface SourceItem {
 
 **Вход:** `{ "refresh_catalog": false }`. В MVP каталог статический: `true` возвращает тот же паспорт с предупреждением, что живое обновление каталога ещё не реализовано.
 
-**Выход:**
+**Выход:** `models` перечисляет модели всех настроенных шлюзов (имеющих API-ключ), каждая запись содержит `provider`; `configured_providers` — их порядок, `active_provider`/`default_model` — шлюз и модель по умолчанию.
 ```json
 {
   "active_provider": "google",
   "default_model": "gemini2",
+  "configured_providers": ["polza", "google"],
   "models": [
     {
+      "provider": "google",
       "alias": "gemini2",
       "provider_model_id": "gemini-decision-2",
       "context_window": 262144,
@@ -510,5 +550,8 @@ export interface ProviderBatchResponse {
 | `refusal` | Частичный отказ модели по одному вопросу (`type: "refusal"`) | Сохраняется на уровне конкретного ответа |
 | `rate_limited` | `HTTP 429` после исчерпания ретраев | Статус прогона `partial`, уже полученные батчи сохранены в SQLite |
 | `provider_error` | Сетевой сбой / `5xx` после ретраев | Статус прогона `partial` или `failed`, детали в `error_summary` |
+| `provider_required` | Живой прогон без переданного адаптера провайдера | Ошибка до чтения источника и сети |
+| `provider_not_configured` | Явно выбранный `provider` не имеет API-ключа в `.env` | Ошибка до сети; в сообщении имя нужной env-переменной (`POLZA_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`), без значения ключа |
+| `provider_mismatch` | Запрошенная `model` не поддерживается выбранным/дефолтным `provider` | Ошибка до сети; при единственном настроенном альтернативном шлюзе сообщение содержит подсказку `provider: "<alt>"` (автопереключения нет) |
 
 > **HTTP 400 бывает трёх видов.** Ошибка схемы или контракта приходит как `error.code=BAD_REQUEST` / `detail.error_type=bad_request`; переполнение окна — тем же `bad_request`, но с подробностями в `error.metadata.raw` (проба 2026-11-22: «request is about 67074 tokens; the limit for the state plus all questions is 64000»). Оба случая нельзя делить и ретраить как токсичный элемент — это дефект запроса. Бинарное деление и статус `safety_blocked` применяются только к `content_blocked` / `safety`, причём маркеры узкие: адаптер сверяет `error.code` и `detail.error_type` с этими двумя значениями точно, без подстрок; при первом реальном другом коде блокировки список `SAFETY_ERROR_MARKERS` в `src/core/providers/systemone.ts` расширяется по пробе. Ответ `model` содержит версию с датой или патчем (`jev-1.14.0`), её нужно сохранять для аудита — адаптер возвращает её в `ProviderBatchResponse.responseModel`. Нативный Google Decisions API возвращает `HTTP 400` с `{"error":{"message":"...","code":"invalid_request"}}` (например, неверный MIME) — это ошибка контракта (`invalid_mime_type`/`bad_request`), не `safety_blocked` и не повод для бинарного деления; поля `model` в ответе Google нет, поэтому `responseModel` там `null` ([Step 0](../verification/step0-gemini-d2-2026-12-16.md)).
