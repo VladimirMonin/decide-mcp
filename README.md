@@ -3,9 +3,9 @@
 Универсальный движок на TypeScript для массового анализа кода, логов, тестов и многошаговых агентских сессий с помощью моделей принятия решений (**System One / Decision Models**).
 
 Работает через три шлюза:
-* **Google AI Studio** — нативный Decisions API (`v1beta`, `gemini2` / `gemini-decision-2`, поддержка мультимедиа);
-* **Polza AI** — протокол System One `POST /api/v1/systemone` (для `gemini2` пока текст, `supportsMedia: false` до живого probe);
-* **OpenRouter** — протокол System One и мультимодальный `state` для `gemini2` (живой probe медиа пока NOT RUN).
+* **Google AI Studio** — нативный Decisions API (`v1beta`, `gemini2` / `gemini-decision-2`): все мультимодальные возможности Step 0 2026-12-17;
+* **OpenRouter** — протокол System One и мультимодальный `state` для `gemini2`: live подтверждены text/image/audio/video/PDF (`detail:"low"`, PDF `type:"file"`), строгий отказ неподтверждённых полей;
+* **Polza AI** — протокол System One `POST /api/v1/systemone`; `google/gemini-decision-2` консервативно `modalities=[]` (модели пока нет).
 
 Один MCP-сервер может работать сразу с несколькими шлюзами: адаптеры создаются лениво по ключам из `.env`, а `provider` в `decide_run` переключает шлюз в той же сессии.
 
@@ -23,7 +23,7 @@
 | `jev` | — | `typesafe/jev` | `typesafe/jev-1.14` | 64K (до 262K) | до 256 на Polza AI | Базовая рабочая модель для кода и текстов, лучшая калибровка вероятностей |
 | `luna` | — | `openai/gpt-6-luna-decisions` | `openai/gpt-6-luna-decisions` | до 1,05M* | до 400 | Длинные истории диалогов и крупные модули |
 
-*\*Точный `context_length` на прокси Polza AI проверяется и фиксируется на Шаге 0 через `GET /api/v1/models/catalog`. `gemini2` на Polza AI — текст и `supportsMedia: false` до появления модели и живого probe; на Google и OpenRouter `supportsMedia: true`.*
+*\*`gemini2` на Google — полный набор подтверждённых возможностей; на OpenRouter — 5 модальностей с подтверждённым `detail:"low"`/PDF `file` и без `resolution/fps/offsets/page_options/URL`; на Polza `google/gemini-decision-2` консервативно `modalities=[]` и `supportsMedia: false`.*
 
 ---
 
@@ -39,6 +39,8 @@ decide-core/
 │   ├── core/
 │   │   ├── types.ts / config.ts / registry.ts
 │   │   ├── schema.ts / media.ts / sources.ts / prefilter.ts
+│   │   ├── registry.ts                # MODEL_REGISTRY + CAPABILITY_MATRIX (provider, model)
+│   │   ├── preflight.ts / url.ts      # capability-валидатор и SSRF-проверка URL
 │   │   ├── tokenizer.ts / batcher.ts / store.ts / query.ts / engine.ts
 │   │   └── providers/
 │   │       ├── types.ts
@@ -47,6 +49,7 @@ decide-core/
 │   ├── servers/
 │   │   └── mcp.ts                     # stdio MCP-сервер (3 инструмента, ленивый ProviderPool)
 │   └── cli/
+│       ├── decide.ts                  # --provider/--model, дефолт/провайдеры/capability-матрица
 │       └── smoke.ts                   # Шаг 0: каталог и живые ответы моделей
 ├── skills/
 │   └── decide-core/SKILL.md           # Основной навык агента для decide-core/decide-mcp
@@ -78,7 +81,7 @@ decide-core/
     └── agent_funnel_stage3.json       # Этап 3 воронки: кластеризация первопричин
 ```
 
-**Состояние на 2026-12-17:** ядро, MCP-сервер с ленивым пулом провайдеров, `SystemOneProvider`, `GoogleDecisionsProvider`, `gemini2`, источник `media`/`ContentPart[]`, нативный Pi v3 JSONL, источник `files`, компактный `filter` и TARGET-маркеры `from_run` реализованы — `npm run build` (exit 0), `npm test` (202/202 pass), живой E2E через `DecisionEngine` (`google`/`gemini2`: изображение, аудио, видео через Files API) пройден. Формат провайдера и расхождения — в [отчёте Шага 0 Polza](docs/verification/step0-smoke-2026-11-22.md) и [отчёте Шага 0 Gemini Decision 2](docs/verification/step0-gemini-d2-2026-12-16.md). Открытые live-проверки: OpenRouter-медиа (нет ключа), PDF и высокие `resolution` на Google.
+**Состояние на 2026-12-17:** ядро, capability-матрица/preflight, MCP-сервер с ленивым пулом провайдеров, `SystemOneProvider`, `GoogleDecisionsProvider`, `gemini2`, mixed `media`/`ContentPart[]` (path/url/per-part), SSRF-валидатор, калиброванный медиа-токенизатор, нативный Pi v3 JSONL, `files`, компактный `filter`, TARGET-маркеры, CLI `decide` и TARGET `from_run` реализованы — `npm run build` (exit 0), `npm test` (231/231 pass), живой E2E через `DecisionEngine`: Google mixed text+2 image / видео-окно / PDF `page_options` (`files.list=0`) и OpenRouter text+PDF, суммарно `$0.0005774` (`[PAID]`). Полная проба — в [отчёте Step 0 multimodal full](docs/verification/step0-multimodal-full-2026-12-17.md), ранние факты — в [Step 0 Polza](docs/verification/step0-smoke-2026-11-22.md) и [Step 0 Google](docs/verification/step0-gemini-d2-2026-12-16.md). Открытые live-проверки: OpenRouter URL/YouTube/telephony/`detail` кроме `low`; Polza `gemini2` — `modalities=[]`.
 
 ---
 
@@ -104,7 +107,7 @@ npm test
 Создайте файл `.env` в корне проекта (не коммитить в Git). Готовый шаблон — [`.env.example`](.env.example):
 
 ```env
-# Активный провайдер по умолчанию: polza | openrouter | google
+# Активный провайдер по умолчанию: google | openrouter | polza (встроенный дефолт: google)
 DECIDE_PROVIDER=google
 
 # Ключи доступа
@@ -117,8 +120,8 @@ POLZA_BASE_URL=https://polza.ai/api/v1
 OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
 GEMINI_BASE_URL=https://generativelanguage.googleapis.com
 
-# Модель по умолчанию (алиас из MODEL_REGISTRY: jev | gemini | gemini2 | ms | luna)
-DECIDE_DEFAULT_MODEL=gemini2
+# Модель по умолчанию: alias или provider model ID (встроенный дефолт: gemini2 / gemini-decision-2)
+DECIDE_MODEL=gemini2
 
 # Ограничения и хранение
 DECIDE_DB_PATH=.decide-mcp/runs.sqlite
@@ -127,7 +130,7 @@ DECIDE_MAX_CONCURRENCY=4
 DECIDE_TIMEOUT_MS=30000
 ```
 
-Для нативного Google используйте `DECIDE_PROVIDER=google`, `GEMINI_API_KEY` и (опционально) `GEMINI_BASE_URL`; ключ `GEMINI_API_KEY` обязателен только для активного провайдера `google`. В одном `.env` можно держать ключи нескольких шлюзов: MCP-сервер создаст адаптер для явно выбранного `provider` по его ключу (`POLZA_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`), а без ключа вернёт `provider_not_configured` с именем нужной переменной.
+Встроенный дефолт — `provider=google`, `model=gemini2` (`gemini-decision-2`). Иерархия выбора: CLI-флаг/MCP-параметр `provider`/`model` → ENV `DECIDE_PROVIDER`/`DECIDE_MODEL` (legacy `DECIDE_DEFAULT_MODEL`) → `.env`/конфиг → встроенный дефолт; пустые/пробельные значения этих переменных считаются незаданными и ведут к дефолту; `model` принимает alias или provider model ID. Для нативного Google используйте `DECIDE_PROVIDER=google`, `GEMINI_API_KEY` и (опционально) `GEMINI_BASE_URL`; в одном `.env` можно держать ключи нескольких шлюзов: MCP-сервер создаст адаптер для явно выбранного `provider` по его ключу (`POLZA_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`), а без ключа вернёт `provider_not_configured` с именем нужной переменной. Посмотреть активный дефолт, настроенных провайдеров и capability-матрицу можно бесплатно: `node dist/cli/decide.js` (флаги `--provider`, `--model`, `--matrix`, `--json`).
 
 ---
 
@@ -149,10 +152,13 @@ $env:DECIDE_PROVIDER="openrouter"
 npm run smoke
 ```
 
-### 2. Запуск MCP-сервера (stdio)
+### 2. Запуск MCP-сервера (stdio) и CLI-обзор
 
 ```powershell
 npm run start:mcp
+
+# Бесплатный обзор: дефолт, настроенные провайдеры и capability-матрица
+node dist/cli/decide.js --provider google --model gemini-decision-2 --matrix --json
 ```
 
 ### 3. Подключение в MCP-клиенте
@@ -169,7 +175,7 @@ npm run start:mcp
         "DECIDE_PROVIDER": "google",
         "GEMINI_API_KEY": "your_gemini_api_key_here",
         "GEMINI_BASE_URL": "https://generativelanguage.googleapis.com",
-        "DECIDE_DEFAULT_MODEL": "gemini2",
+        "DECIDE_MODEL": "gemini2",
         "DECIDE_DB_PATH": "C:/projects/decide-core/.decide-mcp/runs.sqlite",
         "DECIDE_ALLOWED_ROOT": "C:/projects/decide-core"
       }
@@ -178,18 +184,18 @@ npm run start:mcp
 }
 ```
 
-Для Polza AI или OpenRouter замените `DECIDE_PROVIDER`, ключ (`POLZA_API_KEY` / `OPENROUTER_API_KEY`) и при необходимости `DECIDE_DEFAULT_MODEL` (`jev` и др.). Если в `.env` задано несколько ключей, в одном MCP-сеансе можно передавать `provider: "google" | "polza" | "openrouter"` в `decide_run`; `decide_models` покажет `configured_providers` и модели всех настроенных шлюзов с полем `provider`. Без `provider` действует `DECIDE_PROVIDER`; при несовместимой модели движок не переключает шлюз молча, а возвращает `provider_mismatch` с подсказкой `provider`.
+Для Polza AI или OpenRouter замените `DECIDE_PROVIDER`, ключ (`POLZA_API_KEY` / `OPENROUTER_API_KEY`) и при необходимости `DECIDE_MODEL` (`gemini2`, `jev` и др.; можно `gemini-decision-2`). Если в `.env` задано несколько ключей, в одном MCP-сеансе можно передавать `provider: "google" | "polza" | "openrouter"` и `model` в `decide_run`; `decide_models` покажет дефолт, статусы провайдеров, `capability_matrix` и `capabilities` моделей. Без `provider` действует `DECIDE_PROVIDER`; при несовместимой модели движок не переключает шлюз молча, а возвращает `provider_mismatch` с подсказкой `provider`; неподдерживаемая модальность/resolution/фича даёт `unsupported_capability` с `feature`, `provider`, `model`, `supported_providers`.
 
 ---
 
 ## Мультимедиа (быстрый старт)
 
-Источник `type: "media"` принимает **изображения, аудио, видео и PDF** на провайдере `google` с моделью `gemini2` (на OpenRouter — по контракту, живой probe пока NOT RUN; на Polza — `supportsMedia: false`). Пути задаются относительно `DECIDE_ALLOWED_ROOT`; MIME определяется по magic bytes, поэтому текстовый `glob` по-прежнему не подхватывает бинарники. Полный контракт — в [contracts.md](docs/architecture/contracts.md) §2, детали провайдеров — в [providers-and-models.md](docs/architecture/providers-and-models.md).
+Источник `type: "media"` принимает **изображения, аудио, видео и PDF**: на `google/gemini2` подтверждён весь набор Step 0 (mixed text+media, per-part `resolution`, видео-окна, PDF `page_options`, HTTPS/YouTube URL, `audio/l16`); на OpenRouter подтверждены все 5 модальностей с `detail:"low"`, PDF `type:"file"` и запретом неподтверждённых полей; на Polza `gemini2` capabilities консервативно `false`. Legacy `path/paths/layers/pages` сохранены; canonical `parts` позволяет смешивать text+media и задавать per-part `content_layers`/`page_options`/`start_offset`/`end_offset`/`url`. URL проходят SSRF-проверку (только https, без localhost/private IP/приватного DNS). Пути локальных файлов — относительно `DECIDE_ALLOWED_ROOT`; MIME по magic bytes, текстовый `glob` бинарники не подхватывает. Полный контракт — [contracts.md](docs/architecture/contracts.md) §2, детали — [providers-and-models.md](docs/architecture/providers-and-models.md).
 
-* `path` — один файл или `paths` — пачка изображений (кадров). `kind` можно не указывать, если он определяется по magic bytes.
-* `resolution`: `low` | `medium` | `high` | `ultra_high` (изображения/видео/PDF; `ultra_high` только для изображений). `fps`: только видео, `(0, 24]` (по умолчанию 1). `layers`: видео — `frames`/`audio`; PDF — `page_text`/`page_image`. `pages`: только PDF, 1-indexed диапазон `{ "start", "end" }`.
-* `scope: "per_item"`: для аудио/видео/PDF один файл = один батч. `scope: "whole"`: один медиафайл или пачка кадров + до лимита вопросов модели (у `gemini2` на Google — до 1000).
-* `dry_run: true` возвращает оценку медиа-токенов и план батчей без HTTP-вызовов. На Google видео и крупные файлы автоматически уходят через Files API и удаляются после запроса (результаты: image low ≈ 256 токенов, medium ≈ 529; видео low ≈ 64–70 ток/кадр; аудио ≈ 30–52 ток/с).
+* `path`/`paths` — legacy один элемент на файл (изображения/аудио/видео/PDF); `url`/`urls` — HTTPS URL; `parts` — canonical mixed-вход (`text` + media с per-part параметрами), порядок частей сохраняется ровно как во входе (чередование text/media; legacy-склейка text→media — только для `whole` без `parts`). `kind` можно не указывать, если он определяется по magic bytes/расширению.
+* `resolution`: `low` | `medium` | `high` | `ultra_high` (изображения; для видео/PDF `ultra_high` отклоняется preflight `unsupported_capability`, допустимы low/medium/high). `fps`/`content_layers`/`start_offset`/`end_offset` — только video; `page_options`/`pages`/`content_layers` — только PDF; `sample_rate`/`channels` — audio (в т.ч. `audio/l16`).
+* `scope: "per_item"`: медиаэлемент (включая тяжёлый файл) идёт отдельным батчем; `scope: "whole"`: один медиафайл/пачка кадров/mixed parts + до лимита вопросов модели (у `gemini2` на Google — до 1000).
+* `dry_run: true` возвращает оценку медиа-токенов и план батчей без HTTP-вызовов. Калибровка Step 0: image 256/529/1089/2209 (URL ×1.25), видео 64/160/256 ток/кадр (low/medium/high), standalone audio 31 ток/с, видео-аудио 52 ток/с, PDF page_image 260/532/1080 ток/стр., page_text без image-токенов. На Google видео/крупные файлы идут через Files API с удалением в `finally` (`files.list=0`).
 
 **Картинка (скриншот):**
 ```json
@@ -256,6 +262,25 @@ npm run start:mcp
   "dry_run": false
 }
 ```
+
+**Mixed text + 2 изображения с per-part resolution (canonical `parts`):**
+```json
+{
+  "model": "gemini2",
+  "provider": "google",
+  "source": {
+    "type": "media",
+    "parts": [
+      { "type": "text", "text": "Сравни два изображения одного кадра." },
+      { "type": "image", "path": "artifacts/frame.png", "resolution": "low" },
+      { "type": "image", "path": "artifacts/frame.png", "resolution": "ultra_high" }
+    ]
+  },
+  "scope": "whole",
+  "dry_run": true
+}
+```
+PDF: `page_options: { "content_layers": ["page_image", "page_text"] }`; видео: `start_offset: "0s"`, `end_offset: "5s"`, `fps: 2`, `content_layers: ["frames", "audio"]`; URL: `{ "type": "image", "url": "https://...", "resolution": "low" }`.
 
 ---
 

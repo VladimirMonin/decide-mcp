@@ -176,24 +176,69 @@ export type PdfLayer = "page_text" | "page_image";
  * `glob` продолжает автоматически исключать бинарные файлы и null-байты, поэтому
  * изображения/аудио/видео/PDF попадают в ядро только через `type: "media"`.
  */
+export type MediaInputPart =
+  | { type: "text"; text?: string; path?: string } // ровно одно из text/path
+  | { type: "image"; path?: string; url?: string; resolution?: MediaResolution }
+  | {
+      type: "audio";
+      path?: string;
+      url?: string;
+      sample_rate?: number;
+      channels?: number;
+    }
+  | {
+      type: "video";
+      path?: string;
+      url?: string;
+      resolution?: MediaResolution;
+      fps?: number;
+      content_layers?: VideoLayer[];
+      layers?: VideoLayer[];
+      start_offset?: string;
+      end_offset?: string;
+    }
+  | {
+      type: "pdf";
+      path?: string;
+      url?: string;
+      resolution?: MediaResolution;
+      content_layers?: PdfLayer[];
+      layers?: PdfLayer[];
+      page_options?: {
+        content_layers?: PdfLayer[];
+        start_page?: number;
+        end_page?: number;
+      };
+      pages?: { start?: number; end?: number };
+    };
+
 export interface MediaSource {
   type: "media";
-  /** Один файл внутри DECIDE_ALLOWED_ROOT; взаимоисключающе с `paths`. */
+  /** Legacy: ровно одно из path/paths/url/urls/parts. */
   path?: string;
-  /** Пачка файлов (например, кадры); все пути внутри DECIDE_ALLOWED_ROOT. */
   paths?: string[];
-  /** Явный вид; если не задан — определяется по MIME/расширению. */
+  url?: string;
+  urls?: string[];
+  /** Canonical mixed-вход: упорядоченные text + media части. */
+  parts?: MediaInputPart[];
+  /** Явный вид для legacy path/paths/url/urls; для parts задаётся в части. */
   kind?: MediaKind;
-  /** Изображения, видео, PDF; `ultra_high` допустим только для изображений. */
+  /** Legacy shared-настройки (для path/paths/url/urls). */
   resolution?: MediaResolution;
-  /** Только видео: частота кадров в `(0, 24]`, по умолчанию 1. */
   fps?: number;
-  /** Видео: `frames | audio`; PDF: `page_text | page_image`. */
   layers?: VideoLayer[] | PdfLayer[];
-  /** Только PDF: 1-indexed включительно, `start <= end`. */
+  content_layers?: VideoLayer[] | PdfLayer[];
   pages?: { start?: number; end?: number };
-}
-```
+  page_options?: {
+    content_layers?: PdfLayer[];
+    start_page?: number;
+    end_page?: number;
+  };
+  start_offset?: string;
+  end_offset?: string;
+  sample_rate?: number;
+  channels?: number;
+}```
 
 ### Правила `files`, `glob` и Pi v3 JSONL
 * **`files`** — явный список текстовых файлов. Каждый путь проверяется `resolveInsideRoot` (лексически и через `realpath`); выход за `DECIDE_ALLOWED_ROOT` даёт `path_outside_root` и не маскируется предупреждением. Дубликаты после нормализации дедуплицируются, `item_id` — относительный путь от `allowedRoot` с прямыми слэшами. Явно перечисленные файлы **не** отбрасываются `BASE_IGNORE` (включая `build/`). Отсутствующий/нечитаемый/бинарный файл не роняет прогон: в `warnings` попадает причина, `items_skipped` увеличивается, `items_total` включает пропущенный явный файл.
@@ -201,12 +246,15 @@ export interface MediaSource {
 * **Pi v3 JSONL (`jsonl_format`)**. `auto` определяет формат по структуре строк (верхнеуровневые `type: "session"`/`"message"` с вложенным `message.content[]` или известные служебные типы); `generic` принудительно включает старый построчный парсер, `pi_session_v3` — новый. Служебные строки (`session`, `model_change`, `thinking_level_change`, `context_edit`, `compaction`, `branch_summary`, `label`, `custom*`) пропускаются до проекции и **не** считаются шагами и `items_skipped`; битые строки в Pi-режиме также пропускаются. `offset`/`limit` применяются к уже нормализованным шагам. Блоки `message.content[]` (`thinking`, `text`, `toolCall`, `toolResult`, `image`) дают шаги с полями `step_id`, `role`, `tool_name`, `text`, `thinking`, `tool_args`, `tool_result`, `is_error`; `toolResult` сопоставляется с `toolCall` по id и склеивается в тот же шаг (сиротский `toolResult` становится отдельным шагом). Все inline-картинки и `data:image/...;base64,...` вырезаются с заменой на `[image omitted]`; base64 не попадает в `parts`, `meta`, SQLite или сеть. `skeleton` даёт компактные поля + `prefilter_tags`, `full` — полные `thinking`/`tool_args`/`tool_result`, `raw` для Pi v3 — компактный санитизированный JSON шага. Плоский generic JSONL остаётся без изменений.
 
 ### Правила источника `media`
-* `path` и `paths` взаимоисключающие; должен быть задан ровно один. Все пути проходят ту же проверку `path.resolve` + `realpath`, что и текстовые источники; выход за `DECIDE_ALLOWED_ROOT` или symlink/junction наружу даёт `path_outside_root`.
-* `kind` определяется по сигнатуре файла и расширению (PNG/JPEG/WebP/HEIC/GIF/BMP/TIFF, WAV/MP3/AIFF/AAC/OGG/FLAC/M4A/Opus/WebM/L16/ALAW/MULAW, MP4/MPEG/MOV/AVI/WebM/WMV/FLV/3GPP, `application/pdf`). Явный `kind` обязан совпадать с фактическим MIME; несовпадение, `application/octet-stream` или неподдерживаемый тип — ошибка `invalid_mime_type` без сетевого вызова.
-* `resolution`, `fps`, `layers`, `pages` проверяются по виду медиа: `fps` только для видео и в диапазоне `(0, 24]`; `layers` видео — только `frames`/`audio`, PDF — только `page_text`/`page_image`; `pages` только для PDF, положительные, `start <= end`. Неверная комбинация — `invalid_source`. Если `layers` не задан, адаптер использует дефолт провайдера (для видео это эквивалент `frames` + `audio`, для PDF — оба слоя; см. providers-and-models §2a/§4).
-* Несколько `paths` допустимы для пачки изображений (кадров) в `scope: "whole"`; аудио, видео и PDF в одном запросе — один файл. В `scope: "per_item"` каждый медиафайл — отдельный элемент и отдельный батч для аудио/видео/PDF (правило батчера — providers-and-models §4).
-* Проверка размера файла выполняется до кодирования base64/загрузки: превышение лимита провайдера или настроенного предохранителя — `media_too_large`; неподдерживаемая моделью/провайдером медиа или настройка — `unsupported_media_for_provider`.
-* **Бинарники в `glob` не меняются:** автоисключение бинарных файлов (null-байты в первых 8 КБ) и мусорных каталогов сохраняется для текстового `glob`; медиа никогда не подхватываются текстовым `glob` автоматически.
+* **Режимы:** ровно одно из `path`, `paths`, `url`, `urls`, `parts`. `path`/`paths` и `url`/`urls` — legacy-режимы «один элемент на файл/URL» с shared-настройками; `parts` — canonical mixed-режим (один упорядоченный элемент: порядок чередования `text` и media-частей сохраняется ровно как во входе, без сортировки text→media). При `parts` верхнеуровневые настройки запрещены. Внутри `parts` допускается alias `{type:"media", kind:"image|audio|video|pdf", ...}` → `type`.
+* **Per-part параметры:** `resolution` (image/video/pdf), `fps`/`content_layers`/`start_offset`/`end_offset` (video), `content_layers`/`page_options`/`pages` (pdf), `sample_rate`/`channels` (audio). Legacy-поля `layers`/`pages` сохраняются и нормализуются в одни и те же `ContentPart[]` (дублируются в `content_layers`/`page_options` для новых потребителей). `start_offset`/`end_offset` — строки секунд вида `"0s"`/`"10.5s"`, `end_offset > start_offset`.
+* **Локальные пути:** `resolveInsideRoot` + `realpath`; выход за `DECIDE_ALLOWED_ROOT` или symlink/junction наружу — `path_outside_root`. MIME определяется по magic bytes/расширению (для raw `.l16`/`.pcm` — `audio/l16`); `kind` обязан совпадать. `audio/l16` получает default `sample_rate=16000`, `channels=1`, если не заданы явно.
+* **URL-медиа (SSRF):** только `https://`; отклоняются `http://`, `file://`, логин/пароль в URL, `localhost`/`.localhost`/`.local`, loopback/private/link-local/CGNAT IPv4 (`0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, multicast/reserved), IPv6 (`::1`, `::`, `fc00::/7`, `fe80::/10`, multicast, IPv4-mapped private) и домены, резолвящиеся в эти диапазоны (DNS-ошибка — fail-closed; для тестов lookup инжектируется). Нарушение — `invalid_url` до адаптера. MIME/kind выводятся из расширения/типа; несовпадение расширения и `kind` — `invalid_mime_type` (`.webm`/`.mpeg`/`.mp4` для legacy URL без kind трактуются как video; `.mpeg` с `kind:"audio"` — audio/mpeg). Google принимает HTTPS URL только для image и YouTube для video; OpenRouter URL не подтверждён (`remote_url=false`).
+* **Нормализация:** старые и новые поля превращаются в `ContentPart[]` в одном месте (`media.ts`) до preflight и `dry_run`; `parts`/`meta` не содержат base64/байтов. Для URL в `ContentPart` есть `url` (без `path`/`bytes`) и `contentHash=sha256(url)`; для локальных — `path`, `bytes`, `contentHash=sha256(файла)`.
+* **Доменные настройки:** `fps` только video в `(0,24]`; `layers`/`content_layers` video — `frames`/`audio`, pdf — `page_image`/`page_text`; `pages`/`page_options` только pdf, положительные, `start <= end`; `sample_rate`/`channels` только audio. `ultra_high` для video/pdf схемой допускается, но отклоняется preflight-матрицей (`unsupported_capability`) до оценки/сети.
+* **Батчинг:** несколько `paths`/URL изображений допустимы пачкой кадров в `scope: "whole"`; аудио/видео/PDF в одном запросе — один файл. В `per_item` каждый медиаэлемент идёт отдельным батчем (для тяжёлых audio/video/pdf — строго 1 файл = 1 батч). Смешанный `parts`-элемент содержит text + media и в `per_item` также изолируется как медиаэлемент. Legacy-склейка text→media (текст в `state`, затем плоский список медиа) применяется только к `scope: "whole"` без canonical `parts` — к склейке нескольких legacy-элементов; одиночный `parts`-элемент сохраняет исходное чередование частей.
+* **Размер и capability:** проверка размера локального файла до base64/загрузки — `media_too_large`. Неподдерживаемая пара `(provider, model)`, модальность, resolution или фича — `unsupported_capability` с `feature`, `provider`, `model`, `model_alias`, `supported_providers`; адаптерный fallback — `unsupported_media_for_provider` (например, прямой вызов адаптера в обход preflight).
+* **Бинарники в `glob` не меняются:** автоисключение бинарных файлов и мусорных каталогов сохраняется; медиа автоматически через текстовый `glob` не подхватываются.
 
 ### Формат безопасных фильтров (`FilterExpr`)
 Никакого сырого SQL — фильтры задаются декларативно и компилируются в параметризованный запрос:
@@ -238,57 +286,59 @@ export type ContentPart =
   | VideoPart
   | PdfPart;
 
-export interface TextPart {
-  type: "text";
-  text: string;
+export interface TextPart { type: "text"; text: string; }
+
+interface MediaLocation {
+  /** Локальный путь относительно DECIDE_ALLOWED_ROOT (прямые слэши). */
+  path?: string;
+  /** Публичный HTTPS URL; взаимоисключающе с path. */
+  url?: string;
+  /** Размер локального файла; у URL-части отсутствует. */
+  bytes?: number;
+  /** SHA-256 байт файла (или SHA-256 URL для удалённой части). */
+  contentHash: string;
 }
 
-export interface ImagePart {
+export interface ImagePart extends MediaLocation {
   type: "image";
-  /** Путь относительно DECIDE_ALLOWED_ROOT (прямые слэши), не абсолютный. */
-  path: string;
   mimeType: string;
-  bytes: number;
   resolution?: MediaResolution;
-  /** SHA-256 байт файла; в SQLite сводный хэш элемента — items.content_hash. */
-  contentHash: string;
-  /** Необязательная длительность (у изображений обычно не используется). */
   durationSec?: number;
 }
 
-export interface AudioPart {
+export interface AudioPart extends MediaLocation {
   type: "audio";
-  path: string;
   mimeType: string;
-  bytes: number;
-  contentHash: string;
-  /** Длительность из ffprobe, если доступна. */
+  sampleRate?: number;
+  channels?: number;
   durationSec?: number;
 }
 
-export interface VideoPart {
+export interface VideoPart extends MediaLocation {
   type: "video";
-  path: string;
   mimeType: string;
-  bytes: number;
   resolution?: MediaResolution;
   fps?: number;
+  /** Legacy-алиас content_layers; нормализатор заполняет оба поля. */
   layers?: VideoLayer[];
-  contentHash: string;
-  /** Длительность из ffprobe, если доступна. */
+  content_layers?: VideoLayer[];
+  start_offset?: string;
+  end_offset?: string;
   durationSec?: number;
 }
 
-export interface PdfPart {
+export interface PdfPart extends MediaLocation {
   type: "pdf";
-  path: string;
   mimeType: string;
-  bytes: number;
   resolution?: MediaResolution;
   layers?: PdfLayer[];
+  content_layers?: PdfLayer[];
   pages?: { start?: number; end?: number };
-  contentHash: string;
-  /** Число страниц PDF (из метаданных/разбора файла). */
+  page_options?: {
+    content_layers?: PdfLayer[];
+    start_page?: number;
+    end_page?: number;
+  };
   pageCount?: number;
 }
 
@@ -297,18 +347,29 @@ export interface SourceItem {
   seqIndex: number;
   sourceRef: string | null;
   meta: Record<string, unknown>;
-  /** Текст и/или медиа-части; для media-источника только пути/метаданные, без base64. */
+  /** Текст и/или медиа-части; для media-источника только пути/URL/метаданные, без base64. */
   parts: ContentPart[];
-  /** SHA-256 текста (для текстовых источников) или упорядоченных хэшей частей (для media). */
   contentHash: string;
-  /** Короткое текстовое представление для preview/ответа агенту; бинарные байты в него не попадают. */
-  preview: string;
 }
 ```
 
 * Текстовые источники материализуются в один `TextPart` (плюс `preview`/текстовый `content` для совместимости); медиа-источник — в `ImagePart`/`AudioPart`/`VideoPart`/`PdfPart` с метаданными и `contentHash`.
 * В SQLite метаданные частей (тип, путь, MIME, размер, настройки, хэш) лежат в `items.meta_json`, сводный хэш — в `items.content_hash`; base64 и сырые байты не пишутся ни в одну таблицу.
 * `decide_query` с `action: "inspect"` для медиа возвращает `parts` с путями/метаданными и `preview`, а не пытается читать бинарник как UTF-8 и не кодирует его в base64. `from_run` сверяет `contentHash` перезагруженного файла и помечает изменившийся источник (`meta.sourceChanged`).
+
+---
+
+### Capability-матрица `(provider, model)` (`src/core/registry.ts`)
+
+Ключ — пара `(provider, providerModelId)`; движок не содержит ветвлений `if (provider === ...)` в логике возможностей, а читает матрицу через `getCapabilities(alias, provider)`. Для каждой записи хранятся:
+* `modalities`: явный список модальностей (`text`, `image`, `audio`, `video`, `pdf`);
+* `resolutionsByModality`: явные допустимые значения `resolution` для `image`/`video`/`pdf`;
+* `features`: `video_offsets`, `video_fps`, `video_content_layers`, `youtube_url`, `remote_url`, `pdf_page_options`, `mixed_text_and_media`, `mixed_resolution_per_part`, `telephony_audio_mime`;
+* `imageDetail` (только OpenRouter): явный маппинг подтверждённого `low → detail:"low"`;
+* `remoteUrlModalities` (Google: `["image"]`) — для каких модальностей подтверждён HTTPS URL; YouTube — отдельно только для video;
+* `audioMimeTypes` (Google: wav/mp3/aac/ogg/flac/opus/aiff/l16 и др.; OpenRouter: только `audio/wav`/`audio/x-wav`/`audio/wave`) — неподтверждённый MIME даёт `unsupported_capability` (`audio_mime_type`). `telephony_audio_mime` подтверждён только для `audio/l16`.
+
+Факты Step 0: `google/gemini-decision-2` — все 5 модальностей, image `low|medium|high|ultra_high`, video/pdf `low|medium|high`, все 9 features `true`; `openrouter/google/gemini-decision-2` — все 5 модальностей, image только `detail:"low"`, все поля-модификаторы (resolution/fps/offsets/content_layers/page_options/URL/telephony) `false`, `mixed_text_and_media=true`; `polza/google/gemini-decision-2` — консервативно `modalities=[]`, все features `false`. Preflight возвращает `unsupported_capability` с `feature`, `provider`, `model`, `model_alias`, `supported_providers`.
 
 ---
 
@@ -320,8 +381,8 @@ export interface SourceItem {
 **Вход (`DecideRunInput`):**
 ```json
 {
-  "model": "gemini",
-  "provider": "polza",
+  "model": "gemini2",
+  "provider": "google",
   "source": {
     "type": "jsonl",
     "path": "logs/session_01.jsonl",
@@ -340,8 +401,8 @@ export interface SourceItem {
   }
 }
 ```
-* `model`: только алиас из `MODEL_REGISTRY` (`gemini` | `gemini2` | `ms` | `jev` | `luna`); необязателен — берётся `DECIDE_DEFAULT_MODEL`. Явный ID модели в MVP не принимается.
-* `provider`: опционально (`polza` | `openrouter` | `google`), по умолчанию из `DECIDE_PROVIDER`. MCP-сервер держит ленивый пул адаптеров по включённым API-ключам: явный `provider` берёт/создаёт адаптер из пула, отсутствие ключа даёт `provider_not_configured` с именем нужной env-переменной (без значения). Если `provider` не указан, а `model` не поддерживается дефолтным шлюзом, движок не переключает шлюз молча: возвращается `provider_mismatch` с подсказкой `provider: "<alt>"`, если ровно один другой настроенный шлюз поддерживает модель. `provider_mismatch` возникает только когда запрошенная модель реально не поддерживается выбранным шлюзом.
+* **Иерархия выбора:** CLI-флаг/MCP-параметр → ENV (`DECIDE_PROVIDER`, `DECIDE_MODEL`) → `.env`/конфиг → встроенный дефолт **`google / gemini2` (`gemini-decision-2`)**. `model` принимает алиас из `MODEL_REGISTRY` (`gemini` | `gemini2` | `ms` | `jev` | `luna`) или provider model ID (`gemini-decision-2`, `google/gemini-decision-2`, ...), который резолвится в алиас. `DECIDE_DEFAULT_MODEL` поддерживается как legacy-алиас `DECIDE_MODEL` (приоритет ниже). Пустые/пробельные значения `DECIDE_PROVIDER`, `DECIDE_MODEL` и `DECIDE_DEFAULT_MODEL` нормализуются как незаданные и ведут к следующему уровню/встроенному дефолту.
+* `provider`: опционально (`polza` | `openrouter` | `google`), по умолчанию из `DECIDE_PROVIDER` (встроенный дефолт `google`). MCP-сервер держит ленивый пул адаптеров по включённым API-ключам: явный `provider` берёт/создаёт адаптер из пула, отсутствие ключа даёт `provider_not_configured` с именем нужной env-переменной (без значения). Если `provider` не указан, а `model` не поддерживается дефолтным шлюзом, движок не переключает шлюз молча: возвращается `provider_mismatch` с подсказкой `provider: "<alt>"`, если ровно один другой настроенный шлюз поддерживает модель. `provider_mismatch` возникает только когда запрошенная модель реально не поддерживается выбранным шлюзом. Capability-несовместимость (модальность/resolution/фича) даёт `unsupported_capability` до `dry_run`/сети.
 * `scope`:
   * `"whole"` — все элементы источника склеиваются в один общий контекст, и вопросы рубрики задаются 1 раз к целому (например, аудит одного PR, сравнение набора файлов или пачка кадров). Для `source.type: "media"` это один медиафайл или пачка изображений-кадров в одном запросе + до лимита вопросов модели (у `gemini2` на Google — до 1000).
   * `"per_item"` — каждый элемент оценивается по всем вопросам рубрики. Если элементы помещаются вместе в общий `state` (как шаги одной сессии), движок упаковывает их в матрицу `N × M` с явными якорями `item_id` (экономия сетевых раундов и сохранение контекста соседних шагов); если элементы независимы и крупны (например, отдельные файлы кода), каждый файл оценивается в своём батче. Для медиа `per_item`: один файл = один батч для аудио/видео/PDF (подробнее — providers-and-models §4).
@@ -365,9 +426,14 @@ export interface SourceItem {
     "items_blocked": 1,
     "batches_total": 1,
     "input_tokens": 84320,
+    "output_tokens": 0,
     "cost_rub": 7.12,
     "cost_usd": null,
-    "duration_ms": 2340
+    "duration_ms": 2340,
+    "provider_meta": {
+      "provider": "polza",
+      "response_model": "google/gemini-decision-1"
+    }
   },
   "warnings": [],
   "summary": {
@@ -396,6 +462,8 @@ export interface SourceItem {
 }
 ```
 
+* **`stats.provider_meta` (`RunStats.provider_meta`):** у `dry_run` — `null`; у живого прогона — объект, который всегда содержит `provider` и `response_model` (если батчи ответили разными версиями модели — через запятую) плюс метаданные адаптера: `cost_usd` (суммируется по батчам), `response_id`, `upstream_provider`, `cost_details` у System One/OpenRouter и `input_tokens_by_modality` у Google. При нескольких батчах `input_tokens_by_modality` агрегируется суммированием токенов по модальности только если адаптер реально его вернул; для OpenRouter эта разбивка не выдумывается.
+
 > `summary.<question>.buckets` для `score` использует целочисленные ключи: индекс уровня с максимальной вероятностью из `probabilities`, а если вероятностей нет — `floor(score)`. Для `bool` ключи — диапазоны вероятности `0.0..0.1 … 0.9..1.0`.
 
 ---
@@ -406,7 +474,7 @@ export interface SourceItem {
 **Режимы (`action`):**
 1. `"filter"` — вернуть список `item_id` и оценок по новому `FilterExpr` (с `sort_by`, `limit`, `offset`). Дополнительно только для `filter`: `compact?: boolean` (по умолчанию false) и `questions?: string[]` (фильтр `question_id` в ответе). При `compact: true` возвращается `{ runId, total, returned, items }`, где `total` — все совпадения до `limit/offset`, `returned` — число возвращённых, а элемент содержит только `item_id`, `status` и плоскую карту `values: Record<string, number | string | null>` (`prob` для `bool`, `score` для `score`, `choice` для `choice`; у не-ok ответа — `null`). Без `compact` сохраняется прежний формат с `itemId`/`seqIndex`/`preview`/`answers`, но `questions` фильтрует карту `answers`. `compact`/`questions` для других `action` отклоняются `invalid_request`.
 2. `"aggregate"` — вернуть распределения по вопросам (гистограммы `score`/`prob`, счётчики категорий `choice`, доли статусов `safety_blocked` / `skipped_too_large`).
-3. `"inspect"` — вернуть полные исходные тексты (с диска или из кэша) для конкретного списка `item_ids` (максимум 20 за вызов) с опциональным `context_window: N`, чтобы агент-System-Two мог прочитать конкретные кейсы перед написанием правок. Для `media` возвращает `ContentPart[]` с путями и метаданными (`path`, `mimeType`, `bytes`, `resolution`, `fps`, `layers`, `pages`, `contentHash`) и короткий `preview`; бинарник не читается как UTF-8 и не кодируется в base64; изменившийся/пропавший файл даёт предупреждение.
+3. `"inspect"` — вернуть полные исходные тексты (с диска или из кэша) для конкретного списка `item_ids` (максимум 20 за вызов) с опциональным `context_window: N`, чтобы агент-System-Two мог прочитать конкретные кейсы перед написанием правок. Для `media` возвращает `ContentPart[]` с метаданными (`path`/`url`, `mimeType`, `bytes`, `resolution`, `fps`, `content_layers`/`layers`, `start_offset`/`end_offset`, `page_options`/`pages`, `sample_rate`/`channels`, `contentHash`) и короткий `preview`, без base64 и бинарных байтов; бинарник не читается как UTF-8; изменившийся/пропавший файл даёт предупреждение.
 4. `"compare"` — сравнить два прогона (`run_id` и `compare_run_id`) по общим `item_id` и `question_id`: показать среднее расхождение, количество совпадений и самые контрастные элементы (для калибровки моделей или сравнения до/после правки промпта).
 
 **Пример вызова `decide_query` (компактный срез):**
@@ -452,31 +520,65 @@ export interface SourceItem {
 
 **Вход:** `{ "refresh_catalog": false }`. В MVP каталог статический: `true` возвращает тот же паспорт с предупреждением, что живое обновление каталога ещё не реализовано.
 
-**Выход:** `models` перечисляет модели всех настроенных шлюзов (имеющих API-ключ), каждая запись содержит `provider`; `configured_providers` — их порядок, `active_provider`/`default_model` — шлюз и модель по умолчанию.
+**Выход:** `models` перечисляет модели всех настроенных шлюзов (имеющих API-ключ), каждая запись содержит `provider` и `capabilities` (модальности, разрешения, features); `configured_providers` — их порядок; `active_provider`/`default_provider`/`default_model`/`default_model_id` — активный дефолт; `builtin_default` — встроенный `google/gemini2/gemini-decision-2`; `providers` — статус настроенности каждого провайдера (`configured`, `env_key`, `is_default`); `capability_matrix` — матрица по ключу `(provider, modelId)`.
 ```json
 {
   "active_provider": "google",
+  "default_provider": "google",
   "default_model": "gemini2",
+  "default_model_id": "gemini-decision-2",
+  "builtin_default": {
+    "provider": "google",
+    "model": "gemini2",
+    "model_id": "gemini-decision-2"
+  },
   "configured_providers": ["polza", "google"],
+  "providers": [
+    { "provider": "polza", "configured": true, "env_key": "POLZA_API_KEY", "is_default": false },
+    { "provider": "openrouter", "configured": false, "env_key": "OPENROUTER_API_KEY", "is_default": false },
+    { "provider": "google", "configured": true, "env_key": "GEMINI_API_KEY", "is_default": true }
+  ],
+  "capability_matrix": {
+    "google": {
+      "gemini-decision-2": {
+        "modalities": ["text", "image", "audio", "video", "pdf"],
+        "resolutionsByModality": {
+          "image": ["low", "medium", "high", "ultra_high"],
+          "video": ["low", "medium", "high"],
+          "pdf": ["low", "medium", "high"]
+        },
+        "features": {
+          "video_offsets": true, "video_fps": true, "video_content_layers": true,
+          "youtube_url": true, "remote_url": true, "pdf_page_options": true,
+          "mixed_text_and_media": true, "mixed_resolution_per_part": true,
+          "telephony_audio_mime": true
+        }
+      }
+    },
+    "openrouter": {
+      "google/gemini-decision-2": {
+        "modalities": ["text", "image", "audio", "video", "pdf"],
+        "resolutionsByModality": { "image": ["low"], "video": [], "pdf": [] },
+        "imageDetail": { "low": "low" },
+        "features": {
+          "video_offsets": false, "video_fps": false, "video_content_layers": false,
+          "youtube_url": false, "remote_url": false, "pdf_page_options": false,
+          "mixed_text_and_media": true, "mixed_resolution_per_part": false,
+          "telephony_audio_mime": false
+        }
+      }
+    }
+  },
   "models": [
     {
       "provider": "google",
       "alias": "gemini2",
       "provider_model_id": "gemini-decision-2",
-      "context_window": 262144,
-      "max_questions_per_request": 1000,
-      "max_score_levels": 255,
       "supports_media": true,
-      "recommended_for": "Мультимодальные проверки (текст, изображения, аудио, видео, PDF), длинный контекст 262K и до 1000 вопросов на Google; на OpenRouter supports_media=true, на Polza=false до живого probe"
+      "capabilities": { "...": "та же матрица для пары" }
     }
   ],
-  "presets": [
-    "rubrics/code_review_and_logs.json",
-    "rubrics/logs_triage.json",
-    "rubrics/agent_funnel_stage1.json",
-    "rubrics/agent_funnel_stage2.json",
-    "rubrics/agent_funnel_stage3.json"
-  ]
+  "presets": ["rubrics/logs_triage.json"]
 }
 ```
 
@@ -523,10 +625,14 @@ export interface ProviderBatchResponse {
     outputTokens: number;
     costRub?: number;
     costUsd?: number;
+    /** Провайдерские метаданные ответа (usage breakdown, response_id, response_model). */
+    providerMeta?: Record<string, unknown>;
   };
   latencyMs: number;
   /** Ответившая версия модели (`jev-1.14.0`, `google/gemini-decision-1-20261111`): хранится для аудита и `compare`. `null`, если провайдер не вернул поле `model` (нативный Google Decisions API). */
   responseModel: string | null;
+  /** Те же нормализованные метаданные, что и в `usage.providerMeta`. */
+  providerMeta?: Record<string, unknown>;
 }
 ```
 
@@ -541,7 +647,9 @@ export interface ProviderBatchResponse {
 | `invalid_rubric` | Ошибка `zod`-валидации рубрики | Немедленный возврат ошибки с указанием поля |
 | `path_outside_root` | Попытка чтения за пределами `DECIDE_ALLOWED_ROOT` | Блокировка запроса |
 | `unsupported_in_mvp` | Попытка использовать возможность вне согласованного объёма (например, `box` или неподдерживаемый режим) | Понятная ошибка без вызова API |
-| `unsupported_media_for_provider` | Провайдер/модель не поддерживает медиа, вид медиа или настройку (`supportsMedia: false`, Polza для `gemini2` до probe, Google-специфичные `fps`/`layers`/`pages`/Files API на OpenRouter) | Понятная ошибка без вызова API |
+| `unsupported_capability` | Preflight-матрица `(provider, model)` не поддерживает модальность/resolution/фичу (`ultra_high` video/pdf, `fps`/offsets/`content_layers`/`page_options` на OpenRouter, URL/YouTube/`audio/l16` где не подтверждено) | Ошибка до `dry_run`-оценки и сети; поля `feature` (`modality:*`, `resolution:*`, `video_offsets`, `video_fps`, `video_content_layers`, `pdf_page_options`, `remote_url`, `youtube_url`, `audio_mime_type`, `telephony_audio_mime`, `mixed_*`), `provider`, `model`, `model_alias`, `supported_providers`, опционально `value`; подсказка без автопереключения провайдера |
+| `invalid_url` | URL медиа не прошёл SSRF-валидацию (не https, localhost/private IP, домен резолвится в приватный IP, ошибка DNS) | Ошибка до передачи адаптеру и сети |
+| `unsupported_media_for_provider` | Адаптерный отказ вне preflight (например, прямой вызов адаптера с неподтверждённым полем/медиа для OpenRouter или media на Polza) | Понятная ошибка без вызова API |
 | `invalid_mime_type` | MIME не распознан, не совпадает с `kind` или не поддерживается; в том числе Google `HTTP 400 error.code: "invalid_request"` с сообщением про unsupported `mime_type` | Ошибка контракта без сетевого вызова или без деления/ретрая; не `safety_blocked` |
 | `media_too_large` | Медиафайл превышает лимит размера провайдера/предохранителя до кодирования inline base64 или загрузки | Ошибка подготовки источника без сетевого вызова; не путать с `skipped_too_large` по токенам |
 | `skipped_too_large` | Один элемент + вопросы не влезает в `per_question_context` | Элемент пропускается, остальные обрабатываются |

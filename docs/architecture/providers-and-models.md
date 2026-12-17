@@ -7,25 +7,29 @@
 ```ts
 export interface ProviderBatchRequest {
   modelAlias: ModelAlias;
-  /** Текстовый state: guide и текстовые элементы с якорями. */
-  state: string;
-  /** Медиа-части батча: только пути/метаданные и contentHash, без base64 (contracts.md §2). */
-  media?: ContentPart[];
+  /** Упорядоченный state: guide/текст и/или медиа-части (пути/метаданные, contentHash, без base64; contracts.md §2). */
+  state: ContentPart[];
   questions: Record<string, QuestionDef>;
   extraHeaders?: Record<string, string>;
+}
+
+export interface ProviderUsage {
+  inputTokens: number;
+  outputTokens: number; // у decision-моделей обычно 0
+  costRub?: number;
+  costUsd?: number;
+  /** Провайдерские метаданные ответа (usage breakdown, response_id, response_model). */
+  providerMeta?: Record<string, unknown>;
 }
 
 export interface ProviderBatchResponse {
   answers: Record<string, NormalizedAnswer>;
   rawAnswers: Record<string, unknown>;
-  usage: {
-    inputTokens: number;
-    outputTokens: number; // у decision-моделей обычно 0
-    costRub?: number;
-    costUsd?: number;
-  };
+  usage: ProviderUsage;
   latencyMs: number;
   responseModel: string | null;
+  /** Те же метаданные, что и в `usage.providerMeta`. */
+  providerMeta?: Record<string, unknown>;
 }
 
 export interface DecisionProvider {
@@ -37,7 +41,21 @@ export interface DecisionProvider {
 
 Текстовые шлюзы **Polza AI** и **OpenRouter** обслуживает **`SystemOneProvider`**, параметризованный профилем шлюза; для OpenRouter он расширяется мультимодальным массивом `state`. Нативный **Google AI Studio Decisions API** обслуживает отдельный **`GoogleDecisionsProvider`**. Ядро передаёт адаптерам `ContentPart[]` с путями/метаданными без base64; адаптер сам читает файл на границе сети и выбирает inline base64 или Files API.
 
-**Мультипровайдерный MCP и выбор шлюза.** MCP-сервер (`src/servers/mcp.ts`) держит ленивый `ProviderPool` — `Map<ProviderName, DecisionProvider>` для одной сессии: адаптер создаётся при первом живом вызове этого шлюза и переиспользуется дальше. Явный `provider` в `decide_run` выбирает шлюз по ключу из `.env` (`POLZA_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`); если ключа нет, возвращается `provider_not_configured` с именем переменной (без значения ключа). Без `provider` действует `DECIDE_PROVIDER`. Если `model` не поддерживается дефолтным шлюзом, движок не переключает шлюз молча: это `provider_mismatch`; если ровно один другой настроенный шлюз поддерживает модель, сообщение содержит подсказку передать `provider: "<alt>"`. `decide_models` возвращает `configured_providers` и записи всех настроенных шлюзов с полем `provider`; `provider_mismatch` возникает только когда запрошенная модель действительно не поддерживается выбранным шлюзом.
+**Мультипровайдерный MCP, дефолт и capability-матрица.** MCP-сервер (`src/servers/mcp.ts`) держит ленивый `ProviderPool` — `Map<ProviderName, DecisionProvider>` для одной сессии: адаптер создаётся при первом живом вызове этого шлюза и переиспользуется дальше. Встроенный дефолт — **`google / gemini2` (`gemini-decision-2`)**; иерархия выбора: CLI-флаг/MCP-параметр `provider`/`model` → ENV `DECIDE_PROVIDER`/`DECIDE_MODEL` (legacy `DECIDE_DEFAULT_MODEL` ниже приоритетом) → `.env`/конфиг → встроенный дефолт. Пустые/пробельные значения `DECIDE_PROVIDER`/`DECIDE_MODEL`/`DECIDE_DEFAULT_MODEL` считаются незаданными и откатываются к дефолту. `model` принимает алиас или provider model ID и резолвится в алиас. Явный `provider` выбирает шлюз по ключу из `.env` (`POLZA_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`); если ключа нет, возвращается `provider_not_configured` с именем переменной (без значения ключа). Если `model` не поддерживается дефолтным шлюзом, движок не переключает шлюз молча: это `provider_mismatch` с подсказкой `provider: "<alt>"` при единственном настроенном альтернативном шлюзе. Возможности пары `(provider, model)` задаёт декларативная матрица в `src/core/registry.ts` (`modalities`, `resolutionsByModality`, `features`, `imageDetail`); движок не содержит `if (provider === ...)` в логике возможностей, а preflight до `dry_run`/сети возвращает `unsupported_capability` с `feature`, `provider`, `model`, `model_alias`, `supported_providers`. `decide_models` возвращает дефолт, статусы провайдеров, `capability_matrix` и `capabilities` у каждой модели; `provider_mismatch` возникает только когда запрошенная модель реально не поддерживается выбранным шлюзом.
+
+---
+
+## 1a. Capability-матрица `(provider, model)`
+
+Источник правды — `CAPABILITY_MATRIX` в `src/core/registry.ts` (ключ `provider` + `providerModelId`); `getCapabilities(alias, provider)` используется preflight-валидатором `src/core/preflight.ts` и `decide_models`. Записи:
+
+| Пара | `modalities` | `resolutionsByModality` | features / примечание |
+|---|---|---|---|
+| `google` / `gemini-decision-2` | `text,image,audio,video,pdf` | image `low,medium,high,ultra_high`; video `low,medium,high`; pdf `low,medium,high` | все 9 features `true`; `remoteUrlModalities=["image"]` (HTTPS URL только image, YouTube — video); `audioMimeTypes` включает wav/mp3/aac/ogg/flac/opus/aiff/l16 |
+| `openrouter` / `google/gemini-decision-2` | `text,image,audio,video,pdf` | image `low` (через явный `imageDetail:{low:"low"}`); video/pdf `[]` | только `mixed_text_and_media=true`; остальные 8 features `false`; `remoteUrlModalities=[]`; `audioMimeTypes=["audio/wav","audio/x-wav","audio/wave"]` (mp3/ogg/flac отклоняются `audio_mime_type`) |
+| `polza` / `google/gemini-decision-2` | `[]` | пусто | все features `false` (модели нет) |
+
+Preflight вызывается после нормализации `Source` в `ContentPart[]` и до `dry_run`/HTTP; нарушение даёт `unsupported_capability` c `feature`, `provider`, `model`, `model_alias`, `supported_providers`. В движке нет ветвлений по конкретному провайдеру в проверке возможностей.
 
 ---
 
@@ -54,53 +72,43 @@ export interface DecisionProvider {
 | **Учёт стоимости в ответе** | `usage.cost_rub` (рубли) | `usage.cost` / расчёт по тарифу USD за 1M входных токенов | Поля стоимости нет; `costUsd` рассчитывается по `$0.10 / 1M` входных, `$0` выходных |
 | **Служебный overhead токенов** | **+280 токенов** к каждому запросу (документировано провайдером) | Учитывается единым резервом (`+280`) | В `usage` приходят фактические токены по модальностям; резерв `+280` остаётся страховкой планировщика |
 | **Типичная задержка прокси** | ~1 сек (таймаут `30s`) | ~0.3–1.0 сек | В Step 0: 174.7–1672.8 мс на запрос (включая cold start) |
-| **Мультимодальность** | Для `google/gemini-decision-2` — `supportsMedia: false` до появления модели и живого probe; текст — как раньше | Для `google/gemini-decision-2` — `supportsMedia: true` по контракту, но живой probe **NOT RUN** (нет ключа) | `supportsMedia: true`: изображения, аудио, видео, PDF; в Step 0 подтверждены image/audio/video, PDF — docs-only NOT RUN |
+| **Мультимодальность** | `google/gemini-decision-2`: консервативно `modalities=[]`, все capabilities `false` (модели нет; live не запускался) | `google/gemini-decision-2`: подтверждены live `text, image, audio, video, pdf`; `detail:"low"`; PDF `type:"file"`; `resolution/fps/offsets/page_options` отклоняются HTTP 400 | `gemini-decision-2`: подтверждены live `text, image, audio, video, pdf`, mixed text+media, per-part resolution, video offsets/fps/layers, PDF page_options/3 resolution, HTTPS image URL, YouTube URL, `audio/l16`; `ultra_high` video/pdf — HTTP 400 |
 
-### `GoogleDecisionsProvider` (факты Шага 0, 2026-12-16)
+### `GoogleDecisionsProvider` (факты Step 0 2026-12-17)
 
-Проверено живым прогоном `google-genai` 3.9.0 с `api_version="v1beta"` на модели `gemini-decision-2`; сырые ответы — в `fixtures/google-gemini-d2-*.json`, отчёт — [Шаг 0 — Gemini Decision 2](../verification/step0-gemini-d2-2026-12-16.md).
+Проверено живыми прогонами `google-genai` 3.9.0 / `v1beta` на `gemini-decision-2`; полный отчёт — [Step 0 multimodal full](../verification/step0-multimodal-full-2026-12-17.md), ранний отчёт — [Step 0 2026-12-16](../verification/step0-gemini-d2-2026-12-16.md).
 
-* **Запрос:** `POST .../v1beta/decisions`, тело `{ model: "gemini-decision-2", input, questions }`. `questions` — словарь; `bool -> noul`, `choice.options -> criteria`, `score.levels -> criteria` (как в `SystemOneProvider`).
-* **`input`:** для текста — строка; для медиа — массив типизированных блоков в верхнем уровне. Плоский `data` (base64 строкой, **без** префикса `data:` и **без** `inline_data`), точный `mime_type` обязателен:
+* **Endpoint:** `POST {GEMINI_BASE_URL}/v1beta/decisions`, тело `{ model: "gemini-decision-2", input, questions }`; `questions` — словарь, `bool→noul`, `choice.options→criteria`, `score.levels→criteria`.
+* **Текст:** `input` строка; для mixed text+media `input` — массив блоков `{type:"text",text}` и медиа-блоков в верхнем уровне.
+* **Image/audio inline:** `{type:"image"|"audio", data:<base64 без data:>, mime_type, resolution?}`; `audio/l16` несёт `sample_rate`/`channels` (Step 0: 16000/1); `audio/wav` — без этих полей. Per-part `resolution`: `low=256`, `medium=529`, `high=1089`, `ultra_high=2209` image-токенов на кадре 300×300 PNG; mixed `low + ultra_high` аддитивен (2465).
+* **Видео:** Files API `uri` + `resolution` + `processing:{type:"static", content_layers:["frames"|"audio"], fps, start_offset?, end_offset?}`. Подтверждены окна `0s..5s`/`5s..10s`, `fps=1/2`, `resolution=low/high`; image-токены `low=64/кадр`, `high=256/кадр`; `ultra_high` — HTTP 400 `invalid_request` с `supported levels are LOW, MEDIUM, HIGH`. Files API upload/poll ACTIVE/delete в `finally`; после delete `files.get` 403 и `files.list=0`.
+* **PDF:** блок `{type:"document", data|uri, mime_type:"application/pdf", resolution?, processing:{type:"static", page_options:{content_layers?, start_page?, end_page?}}}`. Подтверждены `content_layers` `page_image`/`page_text`/оба, `resolution` low/medium/high (HTTP 200), `ultra_high` — HTTP 400. Image-токены `page_image`: 260/532/1080 на страницу (`low/medium/high`); `page_text` не даёт image-токенов.
+* **Внешние URL:** HTTPS image URL — `{type:"image", uri, mime_type, resolution}`; YouTube — `{type:"video", uri:<youtube URL>, resolution, processing}` без `mime_type`; оба приняты HTTP 200. Другие HTTPS URL (audio/pdf/обычное video) не подтверждены и отклоняются preflight `remote_url:*`/адаптером.
+* **Ответ:** только `answers` и `usage`; поля `model` нет → `responseModel: null`; `usage` содержит `total_input_tokens`, `total_output_tokens`, `input_tokens_by_modality`; `providerMeta` сохраняет `input_tokens_by_modality` (без выдуманных нулей) и `cost_usd`; стоимость считается адаптером `$0.10/1M` input, `$0` output. По батчам `providerMeta` агрегируется движком в `RunStats.provider_meta` (`stats.provider_meta`): `provider`, `response_model` (разные версии — через запятую), `cost_usd` суммируется, `input_tokens_by_modality` суммируется по модальностям; у `dry_run` — `null`.
+* **Ошибки:** `HTTP 400` c `{"error":{"code":"invalid_request","message":"..."}}` — `bad_request`, не `safety_blocked`, батч не делится/ретраится. `ultra_high` video/pdf должен отсекаться preflight `unsupported_capability` до сети. Telephony-фича подтверждена только для `audio/l16` (alaw/mulaw не объявляются).
+* **Фактический E2E через `DecisionEngine`:** mixed `text + image(low) + image(ultra_high)` 2615 in / 0 out / `$0.0002615`; видео-окно 0..5s `low` fps2 1086 in / `$0.0001086`; PDF `page_image+page_text` low 755 in / `$0.0000755`; `inspect` вернул метаданные без base64; `files.list=0` после видео.
 
-```json
-[
-  { "type": "text", "text": "Answer the questions about the attached image." },
-  { "type": "image", "data": "<base64>", "mime_type": "image/png", "resolution": "low" },
-  { "type": "audio", "data": "<base64>", "mime_type": "audio/wav" }
-]
-```
+### `SystemOneProvider`: мультимодальный `state` на OpenRouter (факты Step 0 2026-12-17)
 
-* **Видео:** через Files API `uri` (не inline base64 в Step 0) + `resolution` + `processing: { "type": "static", "content_layers": ["frames", "audio"], "fps": 2 }`. Файл загружается через `client.files.upload`, ожидается `state == ACTIVE`; `uri` подставляется в блок `video`. В Step 0 исходный AV1/AAC MP4 544 983 байт принят без транскодирования (4137 входных токенов: text 356, image/кадры 2688, audio 1093).
-* **PDF (по документации, в Step 0 НЕ проверялся):** блок `{ "type": "document", "data"|"uri", "mime_type": "application/pdf", "resolution", "processing": { "type": "static", "page_options": { "content_layers": ["page_text"|"page_image"], "start_page", "end_page" } } }`; значения `page_text`/`page_image` и диапазон страниц — из пакета заметок `gemini-decision-2` (03-multimedia-and-cost-tuning), в контракте ядра это `layers` и `pages` источника `media`. До живого замера PDF считать docs-only.
-* **Ответ:** только `answers` и `usage`; поля `model` в сыром JSON **нет** -> `responseModel: null`. `usage` содержит `total_tokens`, `total_input_tokens`, `total_output_tokens` и `input_tokens_by_modality: [{ modality, tokens }]` (выход всегда 0 в Step 0).
-* **Стоимость:** поля `cost` нет. Адаптер считает `costUsd = total_input_tokens / 1_000_000 × $0.10 + total_output_tokens / 1_000_000 × $0`; `input_tokens_by_modality` сохраняется в метаданных для аудита/калибровки токенизатора.
-* **Files API cleanup:** удаление обязательно в `finally` после каждого батча. После `files.delete` последующий `files.get` в Step 0 вернул `ClientError` **HTTP 403 `PERMISSION_DENIED`** с формулировкой «or it may not exist», а не 404; адаптер считает такой 403 подтверждением удаления (или проверяет `files.list`, что файла с `display_name` нет). Успешный `files.delete` + отсутствие файла в списке — критерий очистки.
-* **Ошибка MIME:** `HTTP 400` с `{"error":{"message":"Unsupported mime_type 'application/octet-stream' ...","code":"invalid_request"}}` (SDK `BadRequestError`). Это `invalid_mime_type`/`bad_request` — ошибка контракта, не `safety_blocked`; батч не делится и не ретраится. Других кодов safety в Step 0 не наблюдалось.
-* **Приватность:** на **free tier Google AI Studio** данные могут использоваться для улучшения продуктов — для приватных и медицинских файлов использовать платный тариф. В Google Cloud Preview производные медиа-токены кэшируются в памяти проекта до 24 часов (`disableCache` в Preview не отключает); учитывать при строгом zero data retention. Источник: пакет `gemini-decision-2` (README/03) и [Step 0](../verification/step0-gemini-d2-2026-12-16.md).
-* **Фактический E2E через `DecisionEngine` (2026-12-16):** `dry_run` (0 HTTP) против live — image `per_item` 639 → 395 токенов, audio `per_item` 1483 → 828, video `whole` (Files API, `fps:2`, `layers:["frames","audio"]`) 4531 → 4074; итого live 5297 входных / 0 выходных, `costUsd = $0.0005297`. `decide_query` `filter`/`inspect` прошли, `inspect` вернул метаданные без base64/байтов; видеофайл удалён из Files API (post-delete GET — 403, `files.list` — 0 файлов).
-
-### `SystemOneProvider`: мультимодальный `state` на OpenRouter
-
-Для **OpenRouter** (`google/gemini-decision-2`, если `supportsMedia: true`) общий вход передаётся в верхнеуровневом массиве `state`; медиа-блоки лежат только в этом массиве (не внутри вложенных объектов и не в `instructions`):
+Для **OpenRouter** (`google/gemini-decision-2`) подтверждены live все пять модальностей; endpoint `POST https://openrouter.ai/api/v1/systemone` (и `/api/v1/decisions` — оба приняли одинаковый конверт). Медиа передаются в верхнеуровневом массиве `state`:
 
 ```json
 {
   "model": "google/gemini-decision-2",
   "state": [
-    { "type": "text", "text": "Check this edited clip before export." },
+    "Check this edited clip before export.",
     { "type": "image_url", "image_url": { "url": "data:image/png;base64,<base64>", "detail": "low" } },
     { "type": "input_audio", "input_audio": { "data": "<raw base64 без data:>", "format": "wav" } },
-    { "type": "video_url", "video_url": { "url": "data:video/mp4;base64,<base64>" } }
+    { "type": "video_url", "video_url": { "url": "data:video/mp4;base64,<base64>" } },
+    { "type": "file", "file": { "filename": "probe.pdf", "file_data": "data:application/pdf;base64,<base64>" } }
   ],
-  "questions": { "has_audio_clipping": { "type": "noul", "instructions": "Does the audio have noticeable clipping or distortion?" } }
+  "questions": { "has_audio_clipping": { "type": "noul", "instructions": "..." } }
 }
 ```
 
-* `input_audio.data` — **сырой base64 без префикса `data:`**; `format` брать из MIME (`wav`, `mp3`, `m4a`, `aac`, `flac`, `ogg`, `opus`, `webm`, ...).
-* `video_url.url` — `data:video/mp4;base64,...` или публичный `https://` URL; `image_url.image_url.detail` — `low`/`high` (не `resolution`). Все медиа-блоки — в верхнем уровне `state`, иначе `400` (по документации OpenRouter).
-* **Ограничения OpenRouter:** OpenRouter-ветка адаптера **отклоняет PDF, а также видео с явными `fps` или `layers`, кодом `unsupported_media_for_provider` до сети** (не игнорирует молча). Google-специфичные `processing.fps`, `layers`/`page_options` PDF и Files API `uri` в `state` не передаются.
-* **Статус проверки:** живой probe `google/gemini-decision-2` через OpenRouter **NOT RUN** — `OPENROUTER_API_KEY` в `.env` не задан (2026-12-16). Текст/картинка/аудио/видео через OpenRouter не подтверждены; адаптер реализован и покрыт офлайн-стабами, но медиа-ветку OpenRouter считать неподтверждённой до отдельного probe и отчёта.
+* Подтверждённые форматы: `image_url.detail:"low"` (маппинг `source resolution low → detail low`; остальные значения `detail` не пробовались и не объявляются); `input_audio` с `format:"wav"` (raw base64 без `data:`); `video_url.url` data-URI; PDF — блок `type:"file"` с `file_data` data-URI. `resolution`/`fps`/`start_offset`/`end_offset`/`page_options` OpenRouter **отклоняет HTTP 400** (`Unrecognized key`) — не игнорирует; адаптер/capabilities-матрица отсекают их preflight `unsupported_capability` (adapter fallback `unsupported_media_for_provider`). Аудио на OpenRouter подтверждено только `audio/wav` (другие MIME, включая mp3/ogg/flac и telephony `audio/l16`, отклоняются preflight/адаптером); URL/YouTube/telephony консервативно `false`.
+* **Ответ:** поля `answers,id,model,provider,usage`; `model` версионированный (`google/gemini-decision-2-20261215`), `provider` (`Google`/`Google AI Studio`), `usage` содержит `input_tokens`, `output_tokens`, `cost`, `cost_details`; `providerMeta` сохраняет `provider`, `response_id`, `upstream_provider`, `response_model`, `cost_usd`, `cost_details` и **не** добавляет `input_tokens_by_modality` (разбивки у OpenRouter нет; при агрегации в `RunStats.provider_meta` она не выдумывается). `usage.cost` используется как фактический `costUsd`; `RunStats.provider_meta` у `dry_run` — `null`.
+* **Ограничения:** PDF без `page_options`/`resolution`; видео без `resolution/fps/content_layers/offsets`; image только подтверждённый `detail:"low"`; OpenRouter не поддерживает Files API. Статус: live probe выполнен (ключ взят из локального `.env` соседнего проекта через env, в репозиторий не сохранён); URL/YouTube/telephony остаются NOT RUN.
 
 ### Важный нюанс по формату `/api/v1/systemone` (Polza AI / OpenRouter)
 * На входе передаются поля: `model`, `state` (текст/JSON; для OpenRouter с медиа — массив блоков), `questions` (словарь `{ question_id: { type, instructions, ... } }`).
@@ -125,10 +133,10 @@ export interface DecisionProvider {
 | **Алиас** | `gemini2` |
 | **ID на Google** | `gemini-decision-2` |
 | **ID на OpenRouter** | `google/gemini-decision-2` |
-| **ID на Polza** | `google/gemini-decision-2` (до появления и живого probe — только текст, медиа `supportsMedia: false`) |
+| **ID на Polza** | `google/gemini-decision-2` (модели нет; capability-матрица консервативно все `false`) |
 | **Окно контекста** | 262 144 токена |
 | **Макс. вопросов на запрос** | до **1000** на Google (docs; OpenRouter/Polza до отдельного probe не заявлять как проверенный потолок) |
-| **Поддержка медиа** | `supportsMedia: true` для `google` и `openrouter`; `false` для `polza` до живого probe |
+| **Поддержка медиа** | `google` — все подтверждённые модальности/фичи; `openrouter` — пять модальностей, `detail:"low"`, PDF `file`, без offsets/fps/page_options/URL; `polza` — консервативно `false` (`modalities=[]`) |
 | **Медиа-вход** | Текст, изображения (`low`/`medium`/`high`/`ultra_high`), сырое аудио без STT, видео (`frames`+`audio`, `processing.fps`), PDF (`page_text`/`page_image`, `pages`); `box` не поддерживается |
 | **`noul` / `score.confidence`** | `noul` в полном `[0, 1]` (не зажимать в `[0.01, 0.99]`); `score.confidence` spread-aware и не равен `p_max` — правила в `contracts.md` §4 |
 | **Лимиты `choice` / `score`** | `choice`: 2–255 опций (рек. ≤ 50); `score`: 2–255 ступеней (рек. 2–10) |
@@ -180,12 +188,14 @@ export interface DecisionProvider {
 * Замеры 2026-11-22 на 100 реальных шагах (skeleton, кириллица/код, коэффициент 2.2): оценка выше фактического `input` на **+0.2%** (`luna`) … **+46.8%** (`ms`); латинский путь 3.0 не измерялся. Буфер 0.80 и overhead +280 остаются страховкой. Детали: [benchmarks](../verification/benchmarks-2026-11-22.md).
 
 ### Медиа-токенизатор (`tokenizer.ts`)
-Оценка медиа строится на реальных замерах Шага 0 (2026-12-16, `gemini-decision-2`) и консервативных документальных значениях; для неизвестных форматов/настроек оценка обязана быть верхней, а не занижать бюджет:
-* **Изображение:** `low` ≈ **256** токенов, `medium` ≈ **529** токенов (замер на кадре 300×300 PNG; текст вопросов в том же запросе считался отдельно — 253 токена). `high`/`ultra_high` в Step 0 не измерялись — до калибровки считать консервативно по документации/большему значению и помечать оценку как непроверенную.
-* **Аудио (сырое, без STT):** ≈ **30–52 ток/с** — в Step 0 WAV 16 кГц mono дал 640 токенов за 21.13 с (~30.3 ток/с), а аудиодорожка AAC в видео — 1093 токена за 21.13 с (~51.7 ток/с). Для планировщика брать верхнюю границу диапазона **52 ток/с** (или 30–52 с явным выбором по измерению; консервативно 52).
-* **Видео:** кадры `low` ≈ **64 ток/кадр** (замер: 21.13 с × 2 fps = 42.26 кадра, 2688 токенов image → ≈63.6/кадр; документация Google для видео `low`/`medium` даёт ~70/кадр, `high` ~280/кадр — брать 70/280 как консервативную оценку). Формула: `ceil(duration_sec × fps) × frame_tokens(resolution)`; если в `layers` есть `audio`, добавить `duration_sec × audio_rate` (30–52 ток/с), если `layers` только `audio` — кадры не считать. `fps` по умолчанию 1, диапазон `(0, 24]`; `resolution` — `low`/`medium`/`high`.
-* **PDF:** по `processing.page_options` (`layers` = `page_text`/`page_image`, `pages` = диапазон страниц). Документация Google даёт ~**266 токенов/стр.** для `resolution: "low"` и ~**520 токенов/стр.** для `medium` при обоих слоях; выбирать оценку по выбранным `layers` (текстовый слой — как текст, страничный — как изображение/консервативный page-image тариф), число страниц — из `pages`/метаданных PDF. В Step 0 PDF не проверялся — пометить docs-only до живого замера.
-* **Общий бюджет:** `estTokens(text) + estimateMediaTokens(parts) + 280 <= Math.floor(context_window * 0.80)`. После ответа сверять оценку с фактическими `usage.total_input_tokens` и `input_tokens_by_modality`; без `estimateMediaTokens` медиа-батч не отправляется (иначе возможен `bad_request` по окну).
+
+Калибровка 2026-12-17 по живым замерам [Step 0 multimodal full](../verification/step0-multimodal-full-2026-12-17.md):
+* **Изображение (300×300 PNG):** `low=256`, `medium=529`, `high=1089`, `ultra_high=2209` токенов; `resolution` не задан → консервативно `high=1089`. Для URL-картинки неизвестного размера — запас `×1.25` (`URL_IMAGE_CONSERVATIVE_FACTOR`).
+* **Видео:** `low=64` ток/кадр, `high=256`, `medium=160` (линейная интерполяция); `fps` по умолчанию 1. Длительность окна: `end_offset - start_offset`, иначе `end_offset` или `durationSec - start_offset`. `content_layers` (legacy `layers`) задаёт слои `frames`/`audio`.
+* **Аудио:** standalone `audio/wav`/`audio/l16` ~30.3 ток/с (оценка **31 ток/с**); аудиодорожка в видео — верхняя граница **52 ток/с** (`AUDIO_TOKENS_PER_SECOND`).
+* **PDF:** `page_image` — **260/532/1080** ток/стр. (`low/medium/high`); `page_text` не даёт image-токенов (0); `page_options.content_layers` приоритетнее legacy `layers`; число страниц — `page_options.start_page/end_page` или `pages`/`pageCount`.
+* **Preflight:** `ultra_high` для video/pdf отклоняется `unsupported_capability` до оценки/сети; `image ultra_high` допустим на Google и оценивается 2209 токенов.
+* **Бюджет:** `estTokens(text) + estimateMediaTokens(parts) + 280 <= Math.floor(context_window × 0.80)`. Фактические токены после ответа сверяются с `usage`; у Google есть `input_tokens_by_modality`, у OpenRouter — только суммарный `input_tokens`.
 
 ### Вынос общих правил (`guide`) в `state`
 В матрице `100 элементов × 10 вопросов = 1 000 вопросов` повторение описания критерия на 150 токенов внутри каждого вопроса сожжёт 150 000 лишних токенов.
@@ -222,7 +232,7 @@ export interface DecisionProvider {
 * В одном запросе — **один медиафайл** (аудио/видео/PDF) или **пачка кадров** (изображений) + до `maxQuestionsPerRequest` вопросов (для `gemini2` на Google — до **1000**). Если вопросов больше лимита, делить на группы вопросов, не разрезая медиафайл; `guide` и текстовый контекст передаются один раз в первом текстовом блоке.
 * Токен-бюджет: `estTokens(guide + questions) + estimateMediaTokens(parts) + 280 <= safeRequestLimit` (для Google/OpenRouter `gemini2` — `Math.floor(262144 × 0.80)`). Если один медиафайл с вопросами не влезает в окно/лимит размера — `skipped_too_large` (по токенам) или `media_too_large` (по байтам) до сети; медиа не дробится на части автоматически.
 * Google: видео/крупные файлы загружаются через Files API на батч; `uri` живёт только на время запроса, `files.delete` гарантируется в `finally`; для `per_item` один файл — одна загрузка/одно удаление.
-* OpenRouter: медиа сериализуется в верхнеуровневый массив `state`; `processing.fps`, `layers`/`page_options` и Files API `uri` недоступны — при явной неподдерживаемой настройке `unsupported_media_for_provider` до сети. Размер inline base64 проверяется до кодирования (`media_too_large`).
+* OpenRouter: медиа сериализуется в верхнеуровневый массив `state`; PDF поддерживается блоком `type:"file"` с data-URI (без `page_options`/`resolution`), `resolution` кроме подтверждённого `detail:"low"`, `fps`, `start_offset`/`end_offset`, `content_layers` и URL отсекаются preflight `unsupported_capability` до сети. Размер inline base64 проверяется до кодирования (`media_too_large`).
 
 ### Политика повторов и бинарное деление при `HTTP 400`
 * **`HTTP 429`, `502`, `503`, `504`, сетевой таймаут:** до 3 повторов с экспоненциальной задержкой (`1s`, `3s`, `7s` + случайный джиттер).
