@@ -62,7 +62,7 @@
 ### Этап 2. Многомерная диагностика с полным `reasoning` (`~120 × 5 = 600 вопросов`)
 * **Источник:** `from_run` (ссылка на `run_id` Этапа 1, `where: problem_score >= 1.5`, `context_window: 2`, `projection: "full"`). Движок подгружает полный `reasoning`, полные JSON-аргументы и выводы тулов, склеивает пересекающиеся окна соседей (шаг-триггер до и шаг-последствие после), но вешает вопросы строго на целевые `step_id`. В тексте эпизода цель явно выделена `=== TARGET ITEM [<id>] (EVALUATE THIS ITEM) ===`, соседи — `--- CONTEXT BEFORE/AFTER [<id>] ---`.
 * **Модель:** `gemini` или `jev` (в батчах).
-* **Рубрика:** `rubrics/agent_funnel_stage2.json` — 4 ортогональных `bool` (`reasoning_logic_fail`, `overthinking_loop`, `bad_tool_call`, `prompt_violation`) + 1 `score` (`impact_severity`, `0..3`).
+* **Рубрика:** `rubrics/agent_funnel_stage2.json` — 4 ортогональных `bool` (`reasoning_logic_fail`, `overthinking_loop`, `bad_tool_call`, `prompt_violation`) + 1 `score` (`impact_severity`, `0..3`). `overthinking_loop` — только реальное хождение по кругу (повторяющиеся безрезультатные попытки, зацикленные правки); длинный продуктивный `thinking` с последовательным анализом не считается.
 * **Результат:** через `decide_query` оставляем подтверждённые точки отказа (хотя бы один `bool >= 0.75` и `impact_severity >= 1.5`) — обычно 25–45 эпизодов.
 
 ### Этап 3. Таксономическая кластеризация первопричин (`~35 × 3 = 105 вопросов`)
