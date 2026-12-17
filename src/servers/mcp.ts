@@ -14,7 +14,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { loadConfig, type AppConfig } from "../core/config.js";
+import {
+  loadConfig,
+  providerConfigFor,
+  providerEnvKey,
+  type AppConfig,
+} from "../core/config.js";
 import { DecisionEngine, EngineError, type ModelsOutput } from "../core/engine.js";
 import { QueryError } from "../core/query.js";
 import { SourceError } from "../core/sources.js";
@@ -29,7 +34,11 @@ import {
   rubricSchema,
   sourceSchema,
 } from "../core/schema.js";
-import { MODEL_ALIASES, PROVIDER_NAMES } from "../core/types.js";
+import {
+  MODEL_ALIASES,
+  PROVIDER_NAMES,
+  type ProviderName,
+} from "../core/types.js";
 
 export const SERVER_NAME = "decide-mcp";
 export const SERVER_VERSION = "0.1.0";
@@ -47,22 +56,25 @@ const RUN_DESCRIPTION = [
   "Оценивает источник decision-моделью, сохраняет все ответы в SQLite и возвращает",
   "компактную сводку и top_items (сырые данные агенту не отдаются).",
   "rubric — inline JSON-рубрика или путь к пресету внутри rubrics/.",
+  "provider необязателен: явно выбранный шлюз (polza|openrouter|google) берётся из ленивого пула по своему env-ключу; без provider используется DECIDE_PROVIDER.",
   "source type=media (изображения/аудио/видео/PDF) допустим только с моделями и провайдерами, где supportsMedia=true; иначе unsupported_media_for_provider до вызова API.",
+  "source type=files перечисляет конкретные текстовые файлы явно (включая build/) и не подчиняется BASE_IGNORE; jsonl автоопределяет Pi v3 и вырезает base64-картинки.",
   "dry_run=true считает план батчей и токены, не вызывая API и не записывая прогон.",
   MODEL_CHEATSHEET,
 ].join(" ");
 
 const QUERY_DESCRIPTION = [
   "Бесплатные запросы к сохранённому прогону:",
-  "filter — элементы по FilterExpr с сортировкой и пагинацией;",
+  "filter — элементы по FilterExpr с сортировкой и пагинацией; compact=true возвращает total, returned и плоские values, questions ограничивает question_id;",
   "aggregate — распределения score/prob, счётчики choice и доли статусов;",
   "inspect — полные тексты до 20 item_id с context_window (для медиа возвращает путь и метаданные частей, без base64);",
   "compare — сравнение двух прогонов по общим item_id и question_id.",
-  "where/sort_by/limit/offset применяются только к filter; для aggregate и compare они отклоняются, а не игнорируются молча.",
+  "where/sort_by/limit/offset применяются к filter, а для aggregate/compare отклоняются; compact/questions относятся только к filter и отклоняются для остальных action.",
 ].join(" ");
 
 const MODELS_DESCRIPTION = [
   "Паспорт доступных decision-моделей, активный шлюз, лимиты и пресеты рубрик.",
+  "Модели перечисляются по всем настроенным провайдерам (имеющим API-ключ), у каждой записи есть поле provider.",
   "refresh_catalog пока не обновляет каталог: ядро отдаёт статический реестр моделей.",
   MODEL_CHEATSHEET,
 ].join(" ");
@@ -173,6 +185,8 @@ export function createDecideServer(
         item_ids: z.array(z.string().min(1)).max(20).optional(),
         context_window: z.number().int().min(0).max(10).optional(),
         projection: z.enum(PROJECTIONS).optional(),
+        compact: z.boolean().optional(),
+        questions: z.array(questionIdSchema).optional(),
       },
     },
     async (args) => {
@@ -183,6 +197,18 @@ export function createDecideServer(
             args.sort_by === undefined ? null : "sort_by",
             args.limit === undefined ? null : "limit",
             args.offset === undefined ? null : "offset",
+          ].filter((field): field is string => field !== null);
+          if (ignored.length > 0) {
+            throw new EngineError(
+              "invalid_request",
+              `Параметры ${ignored.join(", ")} не применяются к action=${args.action}`,
+            );
+          }
+        }
+        if (args.action !== "filter") {
+          const ignored = [
+            args.compact === undefined ? null : "compact",
+            args.questions === undefined ? null : "questions",
           ].filter((field): field is string => field !== null);
           if (ignored.length > 0) {
             throw new EngineError(
@@ -207,6 +233,8 @@ export function createDecideServer(
                   },
             limit: args.limit,
             offset: args.offset,
+            compact: args.compact,
+            questions: args.questions,
             compare_run_id: args.compare_run_id,
             item_ids: args.item_ids,
             context_window: args.context_window,
@@ -275,25 +303,72 @@ export function createConfiguredProvider(config: AppConfig): DecisionProvider {
 }
 
 /**
- * Боевой запуск: конфиг из `.env` (или `DECIDE_ENV_FILE`), провайдер
- * (Google Decisions API или Polza/OpenRouter) и stdio-транспорт.
- * `DECIDE_ENV_FILE` позволяет подставить тестовый env-файл, не читая рабочий `.env`.
+ * Ленивый кэш провайдеров по шлюзам для одной MCP-сессии.
+ * Экземпляр создаётся только при первом живом вызове выбранного шлюза;
+ * отсутствие ключа даёт `provider_not_configured` с именем env-переменной.
+ */
+export class ProviderPool {
+  private readonly providers = new Map<ProviderName, DecisionProvider>();
+
+  constructor(
+    private readonly config: AppConfig,
+    private readonly factory: (config: AppConfig) => DecisionProvider =
+      createConfiguredProvider,
+  ) {}
+
+  get size(): number {
+    return this.providers.size;
+  }
+
+  has(provider: ProviderName): boolean {
+    return providerConfigFor(this.config, provider) !== undefined;
+  }
+
+  get(provider: ProviderName): DecisionProvider {
+    const cached = this.providers.get(provider);
+    if (cached !== undefined) return cached;
+    const providerConfig = providerConfigFor(this.config, provider);
+    if (providerConfig === undefined) {
+      throw new EngineError(
+        "provider_not_configured",
+        `Провайдер ${provider} не настроен: задайте ${providerEnvKey(provider)} в .env.`,
+      );
+    }
+    const created = this.factory({ ...this.config, provider: providerConfig });
+    this.providers.set(provider, created);
+    return created;
+  }
+
+  clear(): void {
+    this.providers.clear();
+  }
+}
+
+/**
+ * Боевой запуск: конфиг из `.env` (или `DECIDE_ENV_FILE`), ленивый пул
+ * провайдеров и stdio-транспорт. `DECIDE_ENV_FILE` позволяет подставить
+ * тестовый env-файл, не читая рабочий `.env`.
  */
 export async function main(): Promise<void> {
   const envFile = process.env["DECIDE_ENV_FILE"];
   const config = loadConfig(envFile === undefined ? {} : { envFile });
 
-  const provider = createConfiguredProvider(config);
-  const engine = new DecisionEngine({ config, provider });
+  const pool = new ProviderPool(config);
+  const engine = new DecisionEngine({
+    config,
+    resolveProvider: (provider) => pool.get(provider),
+  });
   const server = createDecideServer({ engine });
 
   server.server.onclose = () => {
     engine.close();
+    pool.clear();
   };
 
   await server.connect(new StdioServerTransport());
+  const configured = PROVIDER_NAMES.filter((provider) => pool.has(provider)).join(",");
   console.error(
-    `decide-mcp: stdio готов, provider=${config.provider.name}, model=${config.defaultModel}`,
+    `decide-mcp: stdio готов, provider=${config.provider.name}, configured=${configured}, model=${config.defaultModel}`,
   );
 }
 

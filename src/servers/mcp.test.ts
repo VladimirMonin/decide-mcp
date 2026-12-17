@@ -11,9 +11,10 @@ import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 import {
   createConfiguredProvider,
   createDecideServer,
+  ProviderPool,
   SERVER_NAME,
 } from "./mcp.js";
-import type { AppConfig } from "../core/config.js";
+import { parseConfig, type AppConfig } from "../core/config.js";
 import { GoogleDecisionsProvider } from "../core/providers/google.js";
 import { SystemOneProvider } from "../core/providers/systemone.js";
 import { DecisionEngine } from "../core/engine.js";
@@ -108,14 +109,17 @@ function okayResponse(request: ProviderBatchRequest): ProviderBatchResponse {
 }
 
 class StubProvider implements DecisionProvider {
-  readonly name = "polza";
+  readonly name: string;
   readonly calls: ProviderBatchRequest[] = [];
 
   constructor(
     private readonly handler: (
       request: ProviderBatchRequest,
     ) => Promise<ProviderBatchResponse> | ProviderBatchResponse = okayResponse,
-  ) {}
+    name = "polza",
+  ) {
+    this.name = name;
+  }
 
   async decide(request: ProviderBatchRequest): Promise<ProviderBatchResponse> {
     this.calls.push(request);
@@ -1041,5 +1045,292 @@ test("stdio-сервер пишет в stdout только кадры JSON-RPC",
   } finally {
     if (child.exitCode === null) child.kill();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP ProviderPool переключает polza/google в одной сессии и показывает все модели", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "decide-mcp-pool-"));
+  const config = parseConfig({
+    DECIDE_PROVIDER: "polza",
+    POLZA_API_KEY: "polza-stub-key",
+    GEMINI_API_KEY: "google-stub-key",
+    DECIDE_DEFAULT_MODEL: "ms",
+    DECIDE_DB_PATH: path.join(root, "runs.sqlite"),
+    DECIDE_ALLOWED_ROOT: root,
+  });
+  const polza = new StubProvider((request) => okayResponse(request), "polza");
+  const google = new StubProvider((request) => okayResponse(request), "google");
+  const created: string[] = [];
+  const pool = new ProviderPool(config, (providerConfig) => {
+    created.push(providerConfig.provider.name);
+    return providerConfig.provider.name === "google" ? google : polza;
+  });
+  const engine = new DecisionEngine({
+    config,
+    resolveProvider: (provider) => pool.get(provider),
+  });
+  const server = createDecideServer({ engine });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const client = new Client({ name: "decide-mcp-pool-test", version: "0.0.0" });
+  await client.connect(clientTransport);
+  try {
+    const modelsResponse = (await client.callTool({
+      name: "decide_models",
+      arguments: { refresh_catalog: false },
+    })) as unknown as ToolResponse;
+    assert.ok(!modelsResponse.isError);
+    const models = jsonOf(modelsResponse) as {
+      active_provider: string;
+      configured_providers: string[];
+      models: Array<{ provider: string; alias: string; supports_media: boolean }>;
+    };
+    assert.equal(models.active_provider, "polza");
+    assert.deepEqual(models.configured_providers, ["polza", "google"]);
+    assert.equal(pool.size, 0);
+    assert.deepEqual(created, []);
+    assert.equal(models.models.length, 6);
+    assert.equal(
+      models.models.find((model) => model.provider === "google" && model.alias === "gemini2")
+        ?.supports_media,
+      true,
+    );
+    assert.equal(
+      models.models.find((model) => model.provider === "polza" && model.alias === "gemini2")
+        ?.supports_media,
+      false,
+    );
+
+    const source = { type: "text", items: [{ id: "a", content: "x" }] };
+    const googleRun = (await client.callTool({
+      name: "decide_run",
+      arguments: { model: "gemini2", provider: "google", source, rubric: RUBRIC },
+    })) as unknown as ToolResponse;
+    assert.ok(!googleRun.isError);
+    const googleResult = jsonOf(googleRun) as {
+      provider: string;
+      model_alias: string;
+      model_id: string;
+      status: string;
+    };
+    assert.equal(googleResult.provider, "google");
+    assert.equal(googleResult.model_alias, "gemini2");
+    assert.equal(googleResult.model_id, "gemini-decision-2");
+    assert.equal(googleResult.status, "completed");
+    assert.equal(google.calls.length, 1);
+    assert.equal(polza.calls.length, 0);
+    assert.equal(pool.size, 1);
+    assert.deepEqual(created, ["google"]);
+
+    const polzaRun = (await client.callTool({
+      name: "decide_run",
+      arguments: { model: "ms", provider: "polza", source, rubric: RUBRIC },
+    })) as unknown as ToolResponse;
+    assert.ok(!polzaRun.isError);
+    assert.equal((jsonOf(polzaRun) as { provider: string }).provider, "polza");
+    assert.equal(polza.calls.length, 1);
+    assert.equal(pool.size, 2);
+    assert.deepEqual(created, ["google", "polza"]);
+
+    // Повторный вызов google берёт адаптер из кэша и не создаёт новый.
+    const googleAgain = (await client.callTool({
+      name: "decide_run",
+      arguments: { model: "gemini2", provider: "google", source, rubric: RUBRIC },
+    })) as unknown as ToolResponse;
+    assert.ok(!googleAgain.isError);
+    assert.equal(google.calls.length, 2);
+    assert.equal(pool.size, 2);
+    assert.deepEqual(created, ["google", "polza"]);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.close();
+    pool.clear();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP ProviderPool: нет ключа — явная ошибка с env-переменной; provider_mismatch только для неподдерживаемой модели", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "decide-mcp-pool-errors-"));
+  const config = parseConfig({
+    DECIDE_PROVIDER: "polza",
+    POLZA_API_KEY: "polza-stub-key",
+    DECIDE_DEFAULT_MODEL: "ms",
+    DECIDE_DB_PATH: path.join(root, "runs.sqlite"),
+    DECIDE_ALLOWED_ROOT: root,
+  });
+  const created: string[] = [];
+  const pool = new ProviderPool(config, (providerConfig) => {
+    created.push(providerConfig.provider.name);
+    return new StubProvider((request) => okayResponse(request), providerConfig.provider.name);
+  });
+  const engine = new DecisionEngine({
+    config,
+    resolveProvider: (provider) => pool.get(provider),
+  });
+  const server = createDecideServer({ engine });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const client = new Client({ name: "decide-mcp-pool-errors-test", version: "0.0.0" });
+  await client.connect(clientTransport);
+  try {
+    const source = { type: "text", items: [{ id: "a", content: "x" }] };
+    const missingKey = (await client.callTool({
+      name: "decide_run",
+      arguments: { model: "gemini2", provider: "google", source, rubric: RUBRIC, dry_run: false },
+    })) as unknown as ToolResponse;
+    assert.equal(missingKey.isError, true);
+    const missingError = jsonOf(missingKey) as {
+      error: { code: string; message: string };
+    };
+    assert.equal(missingError.error.code, "provider_not_configured");
+    assert.match(missingError.error.message, /GEMINI_API_KEY/);
+    assert.equal(missingError.error.message.includes("google-stub-key"), false);
+    assert.equal(pool.size, 0);
+    assert.deepEqual(created, []);
+
+    // Гугл настроен, но модель ms у него отсутствует — настоящий provider_mismatch.
+    config.providers = {
+      ...config.providers,
+      google: {
+        name: "google",
+        apiKey: "google-stub-key",
+        baseUrl: "https://example.test",
+        decisionsUrl: "https://example.test/v1beta/decisions",
+        catalogUrl: "https://example.test/v1beta/models",
+      },
+    };
+    const mismatch = (await client.callTool({
+      name: "decide_run",
+      arguments: { model: "ms", provider: "google", source, rubric: RUBRIC },
+    })) as unknown as ToolResponse;
+    assert.equal(mismatch.isError, true);
+    const mismatchError = jsonOf(mismatch) as { error: { code: string; message: string } };
+    assert.equal(mismatchError.error.code, "provider_mismatch");
+    assert.match(mismatchError.error.message, /ms.*google/);
+    assert.equal(pool.size, 0);
+    assert.deepEqual(created, []);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.close();
+    pool.clear();
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // Без provider: если модель не поддерживается дефолтным шлюзом и её
+  // поддерживает ровно один другой настроенный шлюз — строгая подсказка.
+  const hintRoot = mkdtempSync(path.join(tmpdir(), "decide-mcp-pool-hint-"));
+  const hintConfig = parseConfig({
+    DECIDE_PROVIDER: "google",
+    GEMINI_API_KEY: "google-stub-key",
+    POLZA_API_KEY: "polza-stub-key",
+    DECIDE_DEFAULT_MODEL: "gemini2",
+    DECIDE_DB_PATH: path.join(hintRoot, "runs.sqlite"),
+    DECIDE_ALLOWED_ROOT: hintRoot,
+  });
+  const hintPool = new ProviderPool(hintConfig, (providerConfig) =>
+    new StubProvider((request) => okayResponse(request), providerConfig.provider.name),
+  );
+  const hintEngine = new DecisionEngine({
+    config: hintConfig,
+    resolveProvider: (provider) => hintPool.get(provider),
+  });
+  const hintServer = createDecideServer({ engine: hintEngine });
+  const [hintClientTransport, hintServerTransport] = InMemoryTransport.createLinkedPair();
+  await hintServer.connect(hintServerTransport);
+  const hintClient = new Client({ name: "decide-mcp-pool-hint-test", version: "0.0.0" });
+  await hintClient.connect(hintClientTransport);
+  try {
+    const response = (await hintClient.callTool({
+      name: "decide_run",
+      arguments: {
+        model: "ms",
+        source: { type: "text", items: [{ id: "a", content: "x" }] },
+        rubric: RUBRIC,
+      },
+    })) as unknown as ToolResponse;
+    assert.equal(response.isError, true);
+    const error = jsonOf(response) as { error: { code: string; message: string } };
+    assert.equal(error.error.code, "provider_mismatch");
+    assert.match(error.error.message, /provider: "polza"/);
+    assert.match(error.error.message, /POLZA_API_KEY/);
+    assert.equal(hintPool.size, 0);
+  } finally {
+    await hintClient.close();
+    await hintServer.close();
+    hintEngine.close();
+    hintPool.clear();
+    rmSync(hintRoot, { recursive: true, force: true });
+  }
+});
+
+test("decide_query filter compact через MCP: total, returned, item_id/status/values и questions", async () => {
+  const harness = await startHarness(new StubProvider((request) => okayResponse(request)));
+  try {
+    const runResponse = (await harness.client.callTool({
+      name: "decide_run",
+      arguments: {
+        source: {
+          type: "text",
+          items: [
+            { id: "item_a", content: "function add() {}" },
+            { id: "item_b", content: "обычный текст" },
+          ],
+        },
+        rubric: RUBRIC,
+      },
+    })) as unknown as ToolResponse;
+    assert.ok(!runResponse.isError);
+    const run = jsonOf(runResponse) as { run_id: string };
+
+    const compactResponse = (await harness.client.callTool({
+      name: "decide_query",
+      arguments: {
+        run_id: run.run_id,
+        action: "filter",
+        compact: true,
+        questions: ["quality"],
+        limit: 1,
+        sort_by: { question_id: "quality", field: "score", order: "desc" },
+      },
+    })) as unknown as ToolResponse;
+    assert.ok(!compactResponse.isError);
+    const compact = jsonOf(compactResponse) as {
+      action: string;
+      result: {
+        total: number;
+        returned: number;
+        items: Array<Record<string, unknown>>;
+      };
+    };
+    assert.equal(compact.action, "filter");
+    assert.equal(compact.result.total, 2);
+    assert.equal(compact.result.returned, 1);
+    assert.deepEqual(Object.keys(compact.result.items[0] ?? {}).sort(), [
+      "item_id",
+      "status",
+      "values",
+    ]);
+    assert.deepEqual(compact.result.items[0], {
+      item_id: "item_a",
+      status: "ok",
+      values: { quality: 1.5 },
+    });
+
+    const rejected = (await harness.client.callTool({
+      name: "decide_query",
+      arguments: {
+        run_id: run.run_id,
+        action: "aggregate",
+        compact: true,
+        questions: ["quality"],
+      },
+    })) as unknown as ToolResponse;
+    assert.equal(rejected.isError, true);
+    const rejectedError = jsonOf(rejected) as { error: { code: string } };
+    assert.equal(rejectedError.error.code, "invalid_request");
+  } finally {
+    await harness.close();
   }
 });
