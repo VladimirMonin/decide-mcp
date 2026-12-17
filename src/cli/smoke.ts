@@ -8,9 +8,8 @@ import {
   parseConfig,
   type AppConfig,
 } from "../core/config.js";
-import { getModel, listModels } from "../core/registry.js";
+import { getModel, listModels, resolveModelAlias } from "../core/registry.js";
 import {
-  MODEL_ALIASES,
   PROVIDER_NAMES,
   type ModelAlias,
   type ProviderName,
@@ -305,10 +304,6 @@ function isProviderName(value: string): value is ProviderName {
   return (PROVIDER_NAMES as readonly string[]).includes(value);
 }
 
-function isModelAlias(value: string): value is ModelAlias {
-  return (MODEL_ALIASES as readonly string[]).includes(value);
-}
-
 export interface SmokeResult {
   alias: ModelAlias;
   modelId: string;
@@ -370,22 +365,24 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     return 2;
   }
 
-  const requestedAliases = values.model ?? [];
-  for (const alias of requestedAliases) {
-    if (!isModelAlias(alias)) {
-      console.error(`Неизвестная модель: ${alias}`);
+  const requestedAliases: ModelAlias[] = [];
+  for (const input of values.model ?? []) {
+    const alias = resolveModelAlias(input);
+    if (alias === null) {
+      console.error(`Неизвестная модель: ${input}`);
       return 2;
     }
+    requestedAliases.push(alias);
   }
-  const aliases: ModelAlias[] =
-    requestedAliases.length > 0
-      ? (requestedAliases as ModelAlias[])
-      : [...MODEL_ALIASES];
 
   loadEnvFile();
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (providerOverride) env["DECIDE_PROVIDER"] = providerOverride;
   const config: AppConfig = parseConfig(env);
+  const aliases: ModelAlias[] =
+    requestedAliases.length > 0
+      ? requestedAliases
+      : listModels(config.provider.name).map((model) => model.alias);
 
   const outDir = path.resolve(values["out-dir"] ?? "fixtures");
   mkdirSync(outDir, { recursive: true });

@@ -1171,3 +1171,168 @@ test("baseUrl по умолчанию, fetchCatalog без сети и выво�
     `${DEFAULT_GOOGLE_BASE_URL}/v1beta/decisions`,
   );
 });
+
+
+test("Google URL: HTTPS image с mime_type и YouTube video без mime_type + offsets", async () => {
+  const { fetchImpl, calls } = stubFetch((call): StubReply => {
+    assert.equal(call.url, `${BASE}/v1beta/decisions`);
+    return {
+      body: {
+        answers: { is_code: { type: "noul", noul: 0.5 } },
+        usage: {
+          total_input_tokens: 601,
+          total_output_tokens: 0,
+          input_tokens_by_modality: [
+            { modality: "text", tokens: 105 },
+            { modality: "image", tokens: 315 },
+            { modality: "audio", tokens: 181 },
+          ],
+        },
+      },
+    };
+  });
+  const provider = createProvider({ fetchImpl });
+
+  const imageResponse = await provider.decide({
+    modelAlias: "gemini2",
+    state: [
+      {
+        type: "image",
+        url: "https://93.184.216.34/frame.png",
+        mimeType: "image/png",
+        resolution: "low",
+        contentHash: "url-image",
+      },
+    ],
+    questions: { is_code: QUESTIONS.is_code },
+  });
+  assert.equal(imageResponse.answers["is_code"]?.status, "ok");
+  assert.deepEqual(
+    (calls[0]?.body as { input: unknown[] }).input[0],
+    {
+      type: "image",
+      uri: "https://93.184.216.34/frame.png",
+      mime_type: "image/png",
+      resolution: "low",
+    },
+  );
+  assert.equal(
+    imageResponse.usage.providerMeta?.["provider"],
+    "google",
+  );
+  assert.deepEqual(
+    imageResponse.usage.providerMeta?.["input_tokens_by_modality"],
+    [
+      { modality: "text", tokens: 105 },
+      { modality: "image", tokens: 315 },
+      { modality: "audio", tokens: 181 },
+    ],
+  );
+  assert.equal(imageResponse.usage.providerMeta?.["cost_usd"], (601 / 1_000_000) * 0.1);
+
+  await provider.decide({
+    modelAlias: "gemini2",
+    state: [
+      {
+        type: "video",
+        url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        mimeType: "video/mp4",
+        resolution: "low",
+        fps: 1,
+        content_layers: ["frames", "audio"],
+        start_offset: "0s",
+        end_offset: "5s",
+        contentHash: "url-youtube",
+      },
+    ],
+    questions: { is_code: QUESTIONS.is_code },
+  });
+  assert.deepEqual(
+    (calls[1]?.body as { input: unknown[] }).input[0],
+    {
+      type: "video",
+      uri: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+      resolution: "low",
+      processing: {
+        type: "static",
+        content_layers: ["frames", "audio"],
+        fps: 1,
+        start_offset: "0s",
+        end_offset: "5s",
+      },
+    },
+  );
+});
+
+test("Google: PDF page_options, audio/l16 sample_rate/channels и providerMeta", async () => {
+  const root = tempRoot();
+  try {
+    writeFileSync(path.join(root, "doc.pdf"), PDF_BYTES);
+    writeFileSync(path.join(root, "sound.l16"), Buffer.alloc(320, 1));
+    const { fetchImpl, calls } = stubFetch((): StubReply => ({
+      body: {
+        answers: { is_code: { type: "noul", noul: 0.4 } },
+        usage: {
+          total_input_tokens: 142,
+          total_output_tokens: 0,
+          input_tokens_by_modality: [
+            { modality: "text", tokens: 82 },
+            { modality: "audio", tokens: 60 },
+          ],
+        },
+      },
+    }));
+    const provider = createProvider({ fetchImpl, allowedRoot: root });
+
+    const response = await provider.decide({
+      modelAlias: "gemini2",
+      state: [
+        {
+          type: "pdf",
+          path: "doc.pdf",
+          mimeType: "application/pdf",
+          bytes: PDF_BYTES.length,
+          resolution: "low",
+          page_options: {
+            content_layers: ["page_image"],
+            start_page: 1,
+            end_page: 2,
+          },
+          contentHash: sha256(PDF_BYTES),
+        },
+        {
+          type: "audio",
+          path: "sound.l16",
+          mimeType: "audio/l16",
+          bytes: 320,
+          sampleRate: 16000,
+          channels: 1,
+          contentHash: sha256(Buffer.alloc(320, 1)),
+        },
+      ],
+      questions: { is_code: QUESTIONS.is_code },
+    });
+    assert.equal(response.usage.providerMeta?.["provider"], "google");
+    const input = (calls[0]?.body as { input: Array<Record<string, unknown>> }).input;
+    assert.equal(input.length, 2);
+    assert.deepEqual(input[0], {
+      type: "document",
+      data: PDF_BYTES.toString("base64"),
+      mime_type: "application/pdf",
+      resolution: "low",
+      processing: {
+        type: "static",
+        page_options: { content_layers: ["page_image"], start_page: 1, end_page: 2 },
+      },
+    });
+    assert.deepEqual(input[1], {
+      type: "audio",
+      data: Buffer.alloc(320, 1).toString("base64"),
+      mime_type: "audio/l16",
+      sample_rate: 16000,
+      channels: 1,
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -12,6 +12,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test \"dist/**/*.test.js\"",
     "smoke": "npm run build && node dist/cli/smoke.js",
+    "decide": "node dist/cli/decide.js",
     "start:mcp": "node dist/servers/mcp.js"
   },
   "dependencies": {

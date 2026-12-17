@@ -898,6 +898,7 @@ test("stdio-сервер пишет в stdout только кадры JSON-RPC",
   env["DECIDE_ENV_FILE"] = path.join(root, "missing.env");
   env["DECIDE_PROVIDER"] = "polza";
   env["POLZA_API_KEY"] = "stub-key";
+  env["DECIDE_MODEL"] = "ms";
   env["DECIDE_DEFAULT_MODEL"] = "ms";
   env["DECIDE_DB_PATH"] = path.join(root, "runs.sqlite");
   env["DECIDE_ALLOWED_ROOT"] = root;
@@ -1332,5 +1333,188 @@ test("decide_query filter compact через MCP: total, returned, item_id/statu
     assert.equal(rejectedError.error.code, "invalid_request");
   } finally {
     await harness.close();
+  }
+});
+
+
+test("MCP decide_models: дефолт google/gemini-decision-2, статусы провайдеров и capability-матрица", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "decide-mcp-models-"));
+  const config = parseConfig({
+    GEMINI_API_KEY: "gem-stub-key",
+    DECIDE_DB_PATH: path.join(root, "runs.sqlite"),
+    DECIDE_ALLOWED_ROOT: root,
+  });
+  assert.equal(config.provider.name, "google");
+  assert.equal(config.defaultModel, "gemini2");
+  const provider = new StubProvider(okayResponse, "google");
+  const engine = new DecisionEngine({ config, provider });
+  const server = createDecideServer({ engine });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const client = new Client({ name: "decide-mcp-models-test", version: "0.0.0" });
+  await client.connect(clientTransport);
+  try {
+    const response = (await client.callTool({
+      name: "decide_models",
+      arguments: {},
+    })) as unknown as ToolResponse;
+    assert.ok(!response.isError);
+    const models = jsonOf(response) as {
+      active_provider: string;
+      default_provider: string;
+      default_model: string;
+      default_model_id: string;
+      builtin_default: { provider: string; model: string; model_id: string };
+      configured_providers: string[];
+      providers: Array<{ provider: string; configured: boolean; env_key: string; is_default: boolean }>;
+      capability_matrix: Record<string, Record<string, { modalities: string[]; features: Record<string, boolean> }>>;
+      models: Array<{ provider: string; alias: string; capabilities: { modalities: string[] } }>;
+    };
+    assert.equal(models.active_provider, "google");
+    assert.equal(models.default_provider, "google");
+    assert.equal(models.default_model, "gemini2");
+    assert.equal(models.default_model_id, "gemini-decision-2");
+    assert.deepEqual(models.builtin_default, {
+      provider: "google",
+      model: "gemini2",
+      model_id: "gemini-decision-2",
+    });
+    assert.deepEqual(models.configured_providers, ["google"]);
+    assert.equal(models.providers.find((p) => p.provider === "google")?.configured, true);
+    assert.equal(models.providers.find((p) => p.provider === "openrouter")?.configured, false);
+    assert.equal(models.providers.find((p) => p.provider === "polza")?.env_key, "POLZA_API_KEY");
+    assert.deepEqual(
+      models.capability_matrix["google"]?.["gemini-decision-2"]?.modalities,
+      ["text", "image", "audio", "video", "pdf"],
+    );
+    assert.equal(
+      models.capability_matrix["openrouter"]?.["google/gemini-decision-2"]?.features?.["video_offsets"],
+      false,
+    );
+    assert.equal(models.models[0]?.capabilities.modalities.includes("pdf"), true);
+
+    // model принимает provider model ID и резолвится в alias gemini2.
+    const dry = (await client.callTool({
+      name: "decide_run",
+      arguments: {
+        model: "gemini-decision-2",
+        source: { type: "text", items: [{ id: "a", content: "x" }] },
+        rubric: RUBRIC,
+        dry_run: true,
+      },
+    })) as unknown as ToolResponse;
+    assert.ok(!dry.isError);
+    const dryResult = jsonOf(dry) as { model_alias: string; model_id: string };
+    assert.equal(dryResult.model_alias, "gemini2");
+    assert.equal(dryResult.model_id, "gemini-decision-2");
+  } finally {
+    await client.close();
+    await server.close();
+    engine.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP mixed dry_run/live, structured unsupported_capability и inspect metadata без base64", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "decide-mcp-mixed-"));
+  writeFileSync(path.join(root, "frame.png"), PNG_BYTES);
+  const mp4 = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x20]),
+    Buffer.from("ftypisom", "latin1"),
+    Buffer.from([0x00, 0x00, 0x02, 0x00]),
+    Buffer.from("isomiso2avc1mp41", "latin1"),
+    Buffer.alloc(16, 0),
+  ]);
+  writeFileSync(path.join(root, "clip.mp4"), mp4);
+  const base = makeConfig(root);
+  const config: AppConfig = {
+    ...base,
+    provider: {
+      ...base.provider,
+      name: "google",
+      apiKey: "google-stub-key",
+      decisionsUrl: "https://example.test/v1beta/decisions",
+      catalogUrl: "https://example.test/v1beta/models",
+    },
+    defaultModel: "gemini2",
+  };
+  const provider = new StubProvider(okayResponse, "google");
+  const engine = new DecisionEngine({ config, provider });
+  const server = createDecideServer({ engine });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const client = new Client({ name: "decide-mcp-mixed-test", version: "0.0.0" });
+  await client.connect(clientTransport);
+  try {
+    const unsupported = (await client.callTool({
+      name: "decide_run",
+      arguments: {
+        source: { type: "media", path: "clip.mp4", resolution: "ultra_high" },
+        rubric: RUBRIC,
+        dry_run: true,
+      },
+    })) as unknown as ToolResponse;
+    assert.equal(unsupported.isError, true);
+    const error = jsonOf(unsupported) as {
+      error: {
+        code: string;
+        feature: string;
+        provider: string;
+        model: string;
+        model_alias: string;
+        supported_providers: string[];
+      };
+    };
+    assert.equal(error.error.code, "unsupported_capability");
+    assert.equal(error.error.feature, "resolution:video");
+    assert.equal(error.error.provider, "google");
+    assert.equal(error.error.model, "gemini-decision-2");
+    assert.equal(error.error.model_alias, "gemini2");
+    assert.deepEqual(error.error.supported_providers, []);
+
+    const live = (await client.callTool({
+      name: "decide_run",
+      arguments: {
+        scope: "whole",
+        source: {
+          type: "media",
+          parts: [
+            { type: "text", text: "Сравни кадры" },
+            { type: "image", path: "frame.png", resolution: "low" },
+            { type: "image", path: "frame.png", resolution: "ultra_high" },
+          ],
+        },
+        rubric: RUBRIC,
+      },
+    })) as unknown as ToolResponse;
+    assert.ok(!live.isError);
+    const result = jsonOf(live) as { run_id: string; provider: string; model_id: string };
+    assert.equal(result.provider, "google");
+    assert.equal(result.model_id, "gemini-decision-2");
+    assert.equal(provider.calls.length, 1);
+    const state = provider.calls[0]?.state ?? [];
+    assert.equal(state.length, 3);
+    assert.equal(state[0]?.type, "text");
+    assert.equal(JSON.stringify(state).includes(PNG_BYTES.toString("base64")), false);
+
+    const inspect = (await client.callTool({
+      name: "decide_query",
+      arguments: { run_id: result.run_id, action: "inspect", item_ids: ["whole"] },
+    })) as unknown as ToolResponse;
+    assert.ok(!inspect.isError);
+    const inspected = jsonOf(inspect) as {
+      result: { items: Array<{ content: string | null; parts?: Array<Record<string, unknown>> }> };
+    };
+    const item = inspected.result.items[0];
+    assert.equal(item?.content, null);
+    assert.equal(item?.parts?.length, 2);
+    assert.equal(item?.parts?.[0]?.["resolution"], "low");
+    assert.equal(item?.parts?.[1]?.["resolution"], "ultra_high");
+    assert.equal(JSON.stringify(item).includes("base64"), false);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

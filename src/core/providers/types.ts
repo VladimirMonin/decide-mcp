@@ -26,8 +26,10 @@ export interface ProviderUsage {
   outputTokens: number;
   /** Стоимость в рублях (Polza AI). */
   costRub?: number;
-  /** Стоимость в долларах (OpenRouter). */
+  /** Стоимость в долларах (OpenRouter/Google). */
   costUsd?: number;
+  /** Провайдерские метаданные ответа (usage breakdown, id, upstream provider). */
+  providerMeta?: Record<string, unknown>;
 }
 
 export type NormalizedAnswerType = "bool" | "choice" | "score";
@@ -63,6 +65,8 @@ export interface ProviderBatchResponse {
   latencyMs: number;
   /** Ответившая версия модели (`jev-1.14.0`, `…-20261111`); нужна для аудита. */
   responseModel: string | null;
+  /** Нормализованные метаданные ответа провайдера; те же, что в `usage.providerMeta`. */
+  providerMeta?: Record<string, unknown>;
 }
 
 export interface CatalogModelInfo {

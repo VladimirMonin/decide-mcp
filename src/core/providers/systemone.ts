@@ -22,12 +22,13 @@ import {
   type PdfPart,
   type VideoPart,
 } from "../media.js";
-import { getModel } from "../registry.js";
+import { getCapabilities, getModel } from "../registry.js";
 import {
   toProviderQuestion,
   type ProviderQuestion,
   type QuestionDef,
 } from "../schema.js";
+import { isTelephonyAudioMime } from "../url.js";
 import type { ProviderName } from "../types.js";
 import {
   ProviderError,
@@ -342,6 +343,7 @@ function parseSuccess(
   text: string,
   questions: Record<string, QuestionDef>,
   latencyMs: number,
+  providerName: ProviderName,
 ): ProviderBatchResponse {
   const parsed = parseJson(text);
   const root = asRecord(parsed);
@@ -361,12 +363,30 @@ function parseSuccess(
     answers[key] = normalizeAnswer(rawAnswerMap[key], question);
   }
 
+  const usage = parseUsage(root["usage"]);
+  const responseModel = asString(root["model"]);
+  const providerMeta: Record<string, unknown> = { provider: providerName };
+  const responseId = asString(root["id"]);
+  if (responseId !== null) providerMeta["response_id"] = responseId;
+  const upstreamProvider = asString(root["provider"]);
+  if (upstreamProvider !== null) {
+    providerMeta["upstream_provider"] = upstreamProvider;
+  }
+  if (responseModel !== null) providerMeta["response_model"] = responseModel;
+  if (usage.costUsd !== undefined) providerMeta["cost_usd"] = usage.costUsd;
+  const rawUsage = asRecord(root["usage"]);
+  if (rawUsage !== null && rawUsage["cost_details"] !== undefined) {
+    providerMeta["cost_details"] = rawUsage["cost_details"];
+  }
+  // Разбивки по модальностям у OpenRouter нет — не выдумываем нули/пустые поля.
+  usage.providerMeta = providerMeta;
   return {
     answers,
     rawAnswers,
-    usage: parseUsage(root["usage"]),
+    usage,
     latencyMs,
-    responseModel: asString(root["model"]),
+    responseModel,
+    providerMeta,
   };
 }
 
@@ -448,7 +468,10 @@ export class SystemOneProvider implements DecisionProvider {
           { status: null, retryable: false },
         );
       }
-      stateValue = await this.buildMultimodalState(request.state);
+      stateValue = await this.buildMultimodalState(
+        request.state,
+        request.modelAlias,
+      );
     }
     const body = {
       model: model.modelId,
@@ -468,6 +491,7 @@ export class SystemOneProvider implements DecisionProvider {
             response.text,
             request.questions,
             Date.now() - startedMs,
+            this.name,
           );
         }
 
@@ -546,37 +570,47 @@ export class SystemOneProvider implements DecisionProvider {
    */
   private async buildMultimodalState(
     parts: ContentPart[],
+    modelAlias: Parameters<typeof getCapabilities>[0],
   ): Promise<Array<string | Record<string, unknown>>> {
-    for (const part of parts) {
-      if (part.type === "pdf") {
-        throw new ProviderError(
-          "unsupported_media_for_provider",
-          "PDF через OpenRouter не проверен/не поддерживается адаптером",
-          { status: null, retryable: false },
-        );
-      }
-      if (
-        part.type === "video" &&
-        (part.fps !== undefined || part.layers !== undefined)
-      ) {
-        throw new ProviderError(
-          "unsupported_media_for_provider",
-          "OpenRouter не поддерживает fps/layers видео",
-          { status: null, retryable: false },
-        );
-      }
-    }
-
+    const capabilities = getCapabilities(modelAlias, this.name);
     const state: Array<string | Record<string, unknown>> = [];
     for (const part of parts) {
+      if (part.type === "text") {
+        state.push(part.text);
+        continue;
+      }
+      if (part.url !== undefined) {
+        throw new ProviderError(
+          "unsupported_media_for_provider",
+          "OpenRouter не передаёт URL-медиа в state",
+          { status: null, retryable: false },
+        );
+      }
+      if (part.path === undefined) {
+        throw new ProviderError(
+          "provider_error",
+          `У медиа-части ${part.type} нет локального path`,
+          { status: null, retryable: false },
+        );
+      }
       switch (part.type) {
-        case "text":
-          state.push(part.text);
-          break;
         case "image": {
+          if (
+            part.resolution !== undefined &&
+            capabilities.imageDetail?.[part.resolution] === undefined
+          ) {
+            throw new ProviderError(
+              "unsupported_media_for_provider",
+              `OpenRouter не поддерживает image resolution=${part.resolution}; подтверждён только detail=low`,
+              { status: null, retryable: false },
+            );
+          }
           const bytes = await this.readMediaBytes(part);
           const url = `data:${part.mimeType};base64,${bytes.toString("base64")}`;
-          const detail = part.resolution === "low" ? "low" : "high";
+          const detail =
+            capabilities.imageDetail?.[part.resolution ?? "low"] ??
+            capabilities.imageDetail?.low ??
+            "low";
           state.push({
             type: "image_url",
             image_url: { url, detail },
@@ -584,6 +618,19 @@ export class SystemOneProvider implements DecisionProvider {
           break;
         }
         case "audio": {
+          const allowedAudioMimes = capabilities.audioMimeTypes ?? [];
+          const audioMime =
+            part.mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+          if (
+            isTelephonyAudioMime(part.mimeType) ||
+            !allowedAudioMimes.includes(audioMime)
+          ) {
+            throw new ProviderError(
+              "unsupported_media_for_provider",
+              `OpenRouter: audio MIME ${audioMime || "unknown"} не подтверждён (Step 0: только audio/wav)`,
+              { status: null, retryable: false },
+            );
+          }
           const bytes = await this.readMediaBytes(part);
           state.push({
             type: "input_audio",
@@ -595,6 +642,20 @@ export class SystemOneProvider implements DecisionProvider {
           break;
         }
         case "video": {
+          if (
+            part.resolution !== undefined ||
+            part.fps !== undefined ||
+            part.layers !== undefined ||
+            part.content_layers !== undefined ||
+            part.start_offset !== undefined ||
+            part.end_offset !== undefined
+          ) {
+            throw new ProviderError(
+              "unsupported_media_for_provider",
+              "OpenRouter не поддерживает resolution/fps/content_layers/start_offset/end_offset видео",
+              { status: null, retryable: false },
+            );
+          }
           const bytes = await this.readMediaBytes(part);
           state.push({
             type: "video_url",
@@ -604,19 +665,43 @@ export class SystemOneProvider implements DecisionProvider {
           });
           break;
         }
-        case "pdf":
-          // Отсечено выше; ветка нужна для исчерпывающего switch.
-          throw new ProviderError(
-            "unsupported_media_for_provider",
-            "PDF через OpenRouter не проверен/не поддерживается адаптером",
-            { status: null, retryable: false },
-          );
+        case "pdf": {
+          if (
+            part.resolution !== undefined ||
+            part.layers !== undefined ||
+            part.content_layers !== undefined ||
+            part.page_options !== undefined ||
+            part.pages !== undefined
+          ) {
+            throw new ProviderError(
+              "unsupported_media_for_provider",
+              "OpenRouter не поддерживает resolution/page_options/layers для PDF",
+              { status: null, retryable: false },
+            );
+          }
+          const bytes = await this.readMediaBytes(part);
+          state.push({
+            type: "file",
+            file: {
+              filename: path.basename(part.path),
+              file_data: `data:${part.mimeType};base64,${bytes.toString("base64")}`,
+            },
+          });
+          break;
+        }
       }
     }
     return state;
   }
 
   private resolveMediaPath(part: ImagePart | AudioPart | VideoPart | PdfPart): string {
+    if (part.path === undefined) {
+      throw new ProviderError(
+        "provider_error",
+        `У медиа-части ${part.type} нет локального path`,
+        { status: null, retryable: false },
+      );
+    }
     return path.isAbsolute(part.path)
       ? part.path
       : path.resolve(this.allowedRoot, part.path);

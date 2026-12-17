@@ -28,6 +28,7 @@ import type {
 } from "../media.js";
 import { getModel } from "../registry.js";
 import { SchemaError, type QuestionDef } from "../schema.js";
+import { isYouTubeUrl } from "../url.js";
 import { normalizeAnswer } from "./systemone.js";
 import {
   ProviderError,
@@ -243,7 +244,15 @@ function parseUsage(value: unknown): ProviderUsage {
   const costUsd =
     (inputTokens / 1_000_000) * INPUT_USD_PER_MILLION +
     (outputTokens / 1_000_000) * OUTPUT_USD_PER_MILLION;
-  return { inputTokens, outputTokens, costUsd };
+  const providerMeta: Record<string, unknown> = { provider: "google" };
+  const byModality = usage["input_tokens_by_modality"];
+  if (Array.isArray(byModality)) {
+    providerMeta["input_tokens_by_modality"] = byModality;
+  }
+  const totalTokens = asNumber(usage["total_tokens"]);
+  if (totalTokens !== null) providerMeta["total_tokens"] = totalTokens;
+  providerMeta["cost_usd"] = costUsd;
+  return { inputTokens, outputTokens, costUsd, providerMeta };
 }
 
 function parseSuccess(
@@ -269,23 +278,48 @@ function parseSuccess(
     answers[key] = normalizeAnswer(rawAnswerMap[key], question);
   }
 
+  const usage = parseUsage(root["usage"]);
   return {
     answers,
     rawAnswers,
-    usage: parseUsage(root["usage"]),
+    usage,
     latencyMs,
     // В нативном Google Decisions API нет поля model (Step 0).
     responseModel: null,
+    providerMeta: usage.providerMeta,
   };
 }
 
 function pdfProcessing(part: PdfPart): Record<string, unknown> | undefined {
-  if (part.layers === undefined && part.pages === undefined) return undefined;
+  const layers =
+    part.page_options?.content_layers ?? part.content_layers ?? part.layers;
+  const start = part.page_options?.start_page ?? part.pages?.start;
+  const end = part.page_options?.end_page ?? part.pages?.end;
+  if (layers === undefined && start === undefined && end === undefined) {
+    return undefined;
+  }
   const pageOptions: Record<string, unknown> = {};
-  if (part.layers !== undefined) pageOptions["content_layers"] = [...part.layers];
-  if (part.pages?.start !== undefined) pageOptions["start_page"] = part.pages.start;
-  if (part.pages?.end !== undefined) pageOptions["end_page"] = part.pages.end;
+  if (layers !== undefined) pageOptions["content_layers"] = [...layers];
+  if (start !== undefined) pageOptions["start_page"] = start;
+  if (end !== undefined) pageOptions["end_page"] = end;
   return { type: "static", page_options: pageOptions };
+}
+
+function videoProcessing(part: VideoPart): Record<string, unknown> {
+  const processing: Record<string, unknown> = {
+    type: "static",
+    content_layers: [
+      ...(part.content_layers ?? part.layers ?? ["frames", "audio"]),
+    ],
+    fps: part.fps ?? 1,
+  };
+  if (part.start_offset !== undefined) {
+    processing["start_offset"] = part.start_offset;
+  }
+  if (part.end_offset !== undefined) {
+    processing["end_offset"] = part.end_offset;
+  }
+  return processing;
 }
 
 function extensionForMime(mimeType: string): string {
@@ -505,6 +539,13 @@ export class GoogleDecisionsProvider implements DecisionProvider {
   }
 
   private resolveMediaPath(part: MediaContentPart): string {
+    if (part.path === undefined) {
+      throw new ProviderError(
+        "provider_error",
+        `У медиа-части ${part.type} нет локального path`,
+        { status: null, retryable: false },
+      );
+    }
     return path.isAbsolute(part.path)
       ? part.path
       : path.resolve(this.allowedRoot, part.path);
@@ -539,6 +580,26 @@ export class GoogleDecisionsProvider implements DecisionProvider {
         continue;
       }
 
+      if (part.url !== undefined) {
+        if (part.type === "video") {
+          if (!isYouTubeUrl(part.url)) {
+            throw new ProviderError(
+              "unsupported_media_for_provider",
+              "Google: HTTPS URL подтверждён Step 0 только для image (YouTube — для video)",
+              { status: null, retryable: false },
+            );
+          }
+        } else if (part.type !== "image") {
+          throw new ProviderError(
+            "unsupported_media_for_provider",
+            "Google: HTTPS URL подтверждён Step 0 только для image (YouTube — для video)",
+            { status: null, retryable: false },
+          );
+        }
+        blocks.push(this.remoteMediaBlock(part));
+        continue;
+      }
+
       const bytes = await this.readMediaBytes(part);
 
       if (part.type === "video") {
@@ -556,11 +617,7 @@ export class GoogleDecisionsProvider implements DecisionProvider {
         if (part.resolution !== undefined) {
           block["resolution"] = part.resolution;
         }
-        block["processing"] = {
-          type: "static",
-          content_layers: part.layers ?? ["frames", "audio"],
-          fps: part.fps ?? 1,
-        };
+        block["processing"] = videoProcessing(part);
         blocks.push(block);
         continue;
       }
@@ -597,7 +654,14 @@ export class GoogleDecisionsProvider implements DecisionProvider {
       return block;
     }
     if (part.type === "audio") {
-      return { type: "audio", data, mime_type: part.mimeType };
+      const block: Record<string, unknown> = {
+        type: "audio",
+        data,
+        mime_type: part.mimeType,
+      };
+      if (part.sampleRate !== undefined) block["sample_rate"] = part.sampleRate;
+      if (part.channels !== undefined) block["channels"] = part.channels;
+      return block;
     }
     const block: Record<string, unknown> = {
       type: "document",
@@ -609,6 +673,24 @@ export class GoogleDecisionsProvider implements DecisionProvider {
     }
     const processing = pdfProcessing(part);
     if (processing !== undefined) block["processing"] = processing;
+    return block;
+  }
+
+  private remoteMediaBlock(
+    part: ImagePart | VideoPart,
+  ): Record<string, unknown> {
+    const rawUrl = part.url as string;
+    const youtube = part.type === "video";
+    const block: Record<string, unknown> = {
+      type: part.type,
+      uri: rawUrl,
+    };
+    // Step 0: YouTube URL принят без mime_type; HTTPS image — с mime_type.
+    if (!youtube) block["mime_type"] = part.mimeType;
+    if (part.resolution !== undefined) block["resolution"] = part.resolution;
+    if (part.type === "video") {
+      block["processing"] = videoProcessing(part);
+    }
     return block;
   }
 
@@ -626,6 +708,10 @@ export class GoogleDecisionsProvider implements DecisionProvider {
       if (part.resolution !== undefined) {
         block["resolution"] = part.resolution;
       }
+    }
+    if (part.type === "audio") {
+      if (part.sampleRate !== undefined) block["sample_rate"] = part.sampleRate;
+      if (part.channels !== undefined) block["channels"] = part.channels;
     }
     if (part.type === "pdf") {
       const processing = pdfProcessing(part);

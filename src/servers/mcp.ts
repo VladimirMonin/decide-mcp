@@ -34,19 +34,15 @@ import {
   rubricSchema,
   sourceSchema,
 } from "../core/schema.js";
-import {
-  MODEL_ALIASES,
-  PROVIDER_NAMES,
-  type ProviderName,
-} from "../core/types.js";
+import { PROVIDER_NAMES, type ProviderName } from "../core/types.js";
 
 export const SERVER_NAME = "decide-mcp";
 export const SERVER_VERSION = "0.1.0";
 
 const MODEL_CHEATSHEET = [
-  "Выбор модели:",
+  "Выбор модели (встроенный дефолт: provider=google, model=gemini2 / gemini-decision-2):",
   "• gemini — широкий скрининг до 1000 элементов за вызов, окно 262K, ступени score до 255;",
-  "• gemini2 — мультимодальные проверки (изображения/аудио/видео/PDF), окно 262K, до 1000 вопросов на Google; Polza пока без медиа;",
+  "• gemini2 — мультимодальные проверки (изображения/аудио/видео/PDF), окно 262K, до 1000 вопросов на Google; OpenRouter — подтверждённые медиа-возможности, Polza — консервативно без медиа;",
   "• ms — короткие шаги и выбор инструмента, окно 32K, мягкий лимит ~150 вопросов;",
   "• jev — код и тексты, лучшая калибровка вероятностей, окно 64K, жёстко 2–10 ступеней score;",
   "• luna — длинные истории диалогов и крупные модули, окно 1.05M.",
@@ -56,9 +52,9 @@ const RUN_DESCRIPTION = [
   "Оценивает источник decision-моделью, сохраняет все ответы в SQLite и возвращает",
   "компактную сводку и top_items (сырые данные агенту не отдаются).",
   "rubric — inline JSON-рубрика или путь к пресету внутри rubrics/.",
-  "provider необязателен: явно выбранный шлюз (polza|openrouter|google) берётся из ленивого пула по своему env-ключу; без provider используется DECIDE_PROVIDER.",
-  "source type=media (изображения/аудио/видео/PDF) допустим только с моделями и провайдерами, где supportsMedia=true; иначе unsupported_media_for_provider до вызова API.",
-  "source type=files перечисляет конкретные текстовые файлы явно (включая build/) и не подчиняется BASE_IGNORE; jsonl автоопределяет Pi v3 и вырезает base64-картинки.",
+  "provider/model необязательны: явные CLI/MCP значения переопределяют ENV DECIDE_PROVIDER/DECIDE_MODEL и встроенный дефолт google/gemini-decision-2 (alias gemini2); provider берётся из ленивого пула по своему env-ключу.",
+  "source type=media поддерживает legacy path/paths/layers/pages и упорядоченный mixed parts (text + image/audio/video/PDF) с per-part resolution/content_layers/page_options/start_offset/end_offset/url; preflight capability-матрицы отсекает неподдерживаемое кодом unsupported_capability до сети и dry_run.",
+  "HTTPS URL проходят SSRF-проверку (только https, без localhost/private IP); source type=files перечисляет конкретные текстовые файлы явно и не подчиняется BASE_IGNORE; jsonl автоопределяет Pi v3 и вырезает base64-картинки.",
   "dry_run=true считает план батчей и токены, не вызывая API и не записывая прогон.",
   MODEL_CHEATSHEET,
 ].join(" ");
@@ -73,8 +69,8 @@ const QUERY_DESCRIPTION = [
 ].join(" ");
 
 const MODELS_DESCRIPTION = [
-  "Паспорт доступных decision-моделей, активный шлюз, лимиты и пресеты рубрик.",
-  "Модели перечисляются по всем настроенным провайдерам (имеющим API-ключ), у каждой записи есть поле provider.",
+  "Паспорт доступных decision-моделей, активный дефолт provider/model, статус настроенности провайдеров, capability-матрица и пресеты рубрик.",
+  "Модели перечисляются по всем настроенным провайдерам (имеющим API-ключ), у каждой записи есть provider и capabilities.",
   "refresh_catalog пока не обновляет каталог: ядро отдаёт статический реестр моделей.",
   MODEL_CHEATSHEET,
 ].join(" ");
@@ -107,12 +103,13 @@ function errorResult(error: unknown): CallToolResult {
     // Ключи и тела запросов сюда не попадают — только текст исключения.
     console.error(`decide-mcp: internal_error: ${message.slice(0, 500)}`);
   }
+  const details = error instanceof EngineError ? error.details : {};
   return {
     isError: true,
     content: [
       {
         type: "text",
-        text: JSON.stringify({ error: { code, message } }, null, 2),
+        text: JSON.stringify({ error: { code, message, ...details } }, null, 2),
       },
     ],
   };
@@ -131,7 +128,7 @@ export function createDecideServer(
       title: "Оценить источник decision-моделью",
       description: RUN_DESCRIPTION,
       inputSchema: {
-        model: z.enum(MODEL_ALIASES).optional(),
+        model: z.string().trim().min(1).optional(),
         provider: z.enum(PROVIDER_NAMES).optional(),
         source: sourceSchema,
         scope: z.enum(["per_item", "whole"]).optional(),
