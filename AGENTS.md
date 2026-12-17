@@ -50,3 +50,17 @@
 Ядро, capability-матрица/preflight, батчер, SQLite-store, query-движок, `SystemOneProvider` (Polza/OpenRouter), `GoogleDecisionsProvider`, `gemini2`, mixed `media`/`ContentPart[]` (path/url/per-part, порядок `parts` как во входе), `RunStats.provider_meta` (у `dry_run` — `null`), SSRF-валидатор, калиброванный медиа-токенизатор/батчинг, нативный Pi v3 JSONL, `files`, компактный `filter`, TARGET-маркеры, MCP-сервер с ленивым `ProviderPool`, CLI `decide` и основной навык (`skills/decide-core/SKILL.md`) реализованы. Проверено 2026-12-17: `npm run build` — 0, `npm test` — 231/231 pass, живой E2E через `DecisionEngine`: Google mixed text+2 image / видео-окно / PDF `page_options` (`files.list=0`), OpenRouter mixed text+PDF; суммарно `$0.0005774` (`[PAID]`, 4 живых вызова); dogfooding-аудит diff через `google/gemini-decision-2` — 2 прогона, суммарно `$0.0085733`. Шаг 0 Polza AI (`google/gemini-decision-1` и др.) — [отчёт 2026-11-22](docs/verification/step0-smoke-2026-11-22.md); пробы safety/overflow — [отчёт 2026-11-22](docs/verification/probes-safety-overflow-2026-11-22.md); нативный Google Decisions API (`gemini-decision-2`) — [отчёт 2026-12-16](docs/verification/step0-gemini-d2-2026-12-16.md); полная мультимодальная проба Google+OpenRouter — [отчёт 2026-12-17](docs/verification/step0-multimodal-full-2026-12-17.md).
 
 Открытые live-проверки: OpenRouter URL/YouTube/telephony и `detail` кроме `low` — NOT RUN (консервативно `false`); Polza `google/gemini-decision-2` — `modalities=[]`, все capabilities `false` (модели нет).
+
+## Gemini Notebook & Drive Sync
+
+- **Methodology & local hub:** follow the `gemini-notebook-curator` skill (Variant B) and locate the local Sync Command Center via `my-notebook-sync`.
+- **Command Center profile:** profile `decide-core` (`profiles/decide-core.yaml`, stored outside Git).
+- **Gemini Notebook:** **`decide-core`** (also exportable on demand as a read-only Google Drive mirror via `--target gdrive`).
+- **Synced scope:** active docs/instructions and deterministic code map (`05_Code_Map_TS.md`); `.env*`, secrets, runtime logs, raw test artifacts, media, and databases are excluded.
+- **Sync commands (run from the Command Center):**
+  ```bash
+  nlm login --check   # if expired, run: nlm auth refresh
+  python <sync-hub>/code-projects/sync_code_projects.py sync --project decide-core --dry-run
+  python <sync-hub>/code-projects/sync_code_projects.py sync --project decide-core
+  ```
+> Sync after releases, tag bumps, major features, or doc restructures (check `triage --project decide-core` for grey-zone files and refresh Master MOC afterwards).
