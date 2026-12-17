@@ -553,8 +553,9 @@ test("media отклоняет неверные pages и комбинации н
       fps: 2,
     }).success,
   );
+  // ultra_high видео/PDF пропускается схемой и отклоняется preflight-матрицей.
   assert.ok(
-    !sourceSchema.safeParse({
+    sourceSchema.safeParse({
       type: "media",
       path: "a.mp4",
       kind: "video",
@@ -583,6 +584,97 @@ test("media отклоняет неверные pages и комбинации н
       path: "a.mp4",
       kind: "video",
       layers: ["frames", "page_text"],
+    }).success,
+  );
+});
+
+test("media: canonical mixed parts с text + per-part параметрами и url", () => {
+  const mixed = {
+    type: "media",
+    parts: [
+      { type: "text", text: "контекст" },
+      { type: "image", path: "a.png", resolution: "low" },
+      { type: "image", url: "https://example.com/b.png", resolution: "ultra_high" },
+      {
+        type: "video",
+        path: "a.mp4",
+        resolution: "high",
+        fps: 2,
+        content_layers: ["frames", "audio"],
+        start_offset: "0s",
+        end_offset: "5s",
+      },
+      {
+        type: "pdf",
+        path: "a.pdf",
+        resolution: "medium",
+        page_options: {
+          content_layers: ["page_image", "page_text"],
+          start_page: 1,
+          end_page: 2,
+        },
+      },
+      { type: "audio", path: "a.l16", sample_rate: 16000, channels: 1 },
+      // kind-алиас внутри parts нормализуется в type.
+      { type: "media", kind: "image", path: "c.png" },
+    ],
+  };
+  const parsed = sourceSchema.safeParse(mixed);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  if (!parsed.success) return;
+  assert.equal(parsed.data.type, "media");
+  if (parsed.data.type !== "media" || parsed.data.parts === undefined) return;
+  assert.equal(parsed.data.parts.length, 7);
+  assert.equal(parsed.data.parts[6]?.type, "image");
+});
+
+test("media parts: ошибки path/url, offset, page_options и смешивания с верхним уровнем", () => {
+  const bad = [
+    { type: "media", parts: [{ type: "image", path: "a.png", url: "https://example.com/a.png" }] },
+    { type: "media", parts: [{ type: "image" }] },
+    { type: "media", parts: [{ type: "text" }] },
+    { type: "media", parts: [{ type: "text", text: "x", path: "a.txt" }] },
+    {
+      type: "media",
+      parts: [{ type: "video", path: "a.mp4", start_offset: "5", end_offset: "10s" }],
+    },
+    {
+      type: "media",
+      parts: [{ type: "video", path: "a.mp4", start_offset: "10s", end_offset: "5s" }],
+    },
+    {
+      type: "media",
+      parts: [{ type: "video", path: "a.mp4", start_offset: "0s", end_offset: "0s" }],
+    },
+    {
+      type: "media",
+      parts: [{ type: "pdf", path: "a.pdf", page_options: { start_page: 3, end_page: 2 } }],
+    },
+    { type: "media", parts: [{ type: "image", path: "a.png" }], resolution: "low" },
+    { type: "media", path: "a.png", url: "https://example.com/a.png" },
+    { type: "media", path: "a.png", parts: [{ type: "image", path: "a.png" }] },
+    { type: "media", urls: [] },
+  ];
+  for (const input of bad) {
+    assert.equal(
+      sourceSchema.safeParse(input).success,
+      false,
+      JSON.stringify(input),
+    );
+  }
+  assert.ok(
+    sourceSchema.safeParse({
+      type: "media",
+      url: "https://example.com/a.png",
+      kind: "image",
+      resolution: "low",
+    }).success,
+  );
+  assert.ok(
+    sourceSchema.safeParse({
+      type: "media",
+      urls: ["https://example.com/a.png", "https://example.com/b.png"],
+      kind: "image",
     }).success,
   );
 });

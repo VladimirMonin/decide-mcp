@@ -654,7 +654,10 @@ function mediaPartsFromMeta(metaJson: string | null): ContentPart[] | null {
     const record = entry as Record<string, unknown>;
     if (!MEDIA_PART_TYPES.has(record["type"])) continue;
     const partPath = record["path"];
-    if (typeof partPath !== "string" || partPath.length === 0) continue;
+    const partUrl = record["url"];
+    const hasPath = typeof partPath === "string" && partPath.length > 0;
+    const hasUrl = typeof partUrl === "string" && partUrl.length > 0;
+    if (!hasPath && !hasUrl) continue;
     parts.push(record as unknown as ContentPart);
   }
   return parts.length > 0 ? parts : null;

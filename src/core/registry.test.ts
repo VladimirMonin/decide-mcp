@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { batchLimitsFor, planBatches } from "./batcher.js";
-import { MODEL_REGISTRY, getModel, listModels } from "./registry.js";
+import {
+  CAPABILITY_MATRIX,
+  MODEL_REGISTRY,
+  getCapabilities,
+  getModel,
+  listModels,
+  resolveModelAlias,
+  supportingProviders,
+} from "./registry.js";
 import { MODEL_ALIASES } from "./types.js";
 
 test("реестр содержит пять моделей, включая gemini2", () => {
@@ -137,4 +145,72 @@ test("тарифы Polza за 1M входных токенов", () => {
   assert.equal(MODEL_REGISTRY.jev.polzaInputPriceRubPerMillion, 17.09);
   assert.equal(MODEL_REGISTRY.luna.polzaInputPriceRubPerMillion, 11.72);
   assert.equal(MODEL_REGISTRY.gemini2.polzaInputPriceRubPerMillion, 0);
+});
+
+
+test("capability-матрица: google, openrouter и polza по живым фактам Step 0", () => {
+  const google = getCapabilities("gemini2", "google");
+  assert.equal(google.provider, "google");
+  assert.equal(google.modelId, "gemini-decision-2");
+  assert.deepEqual(google.modalities, ["text", "image", "audio", "video", "pdf"]);
+  assert.deepEqual(google.resolutionsByModality, {
+    image: ["low", "medium", "high", "ultra_high"],
+    video: ["low", "medium", "high"],
+    pdf: ["low", "medium", "high"],
+  });
+  for (const feature of Object.values(google.features)) {
+    assert.equal(feature, true);
+  }
+  assert.deepEqual(google.remoteUrlModalities, ["image"]);
+  assert.ok(google.audioMimeTypes?.includes("audio/l16"));
+  assert.ok(google.audioMimeTypes?.includes("audio/wav"));
+
+  const openrouter = getCapabilities("gemini2", "openrouter");
+  assert.equal(openrouter.modelId, "google/gemini-decision-2");
+  assert.deepEqual(openrouter.modalities, ["text", "image", "audio", "video", "pdf"]);
+  assert.deepEqual(openrouter.resolutionsByModality, {
+    image: ["low"],
+    video: [],
+    pdf: [],
+  });
+  assert.deepEqual(openrouter.imageDetail, { low: "low" });
+  assert.deepEqual(openrouter.audioMimeTypes, ["audio/wav", "audio/x-wav", "audio/wave"]);
+  assert.equal(openrouter.features.mixed_text_and_media, true);
+  assert.equal(openrouter.features.video_offsets, false);
+  assert.equal(openrouter.features.video_fps, false);
+  assert.equal(openrouter.features.video_content_layers, false);
+  assert.equal(openrouter.features.pdf_page_options, false);
+  assert.equal(openrouter.features.mixed_resolution_per_part, false);
+  assert.equal(openrouter.features.remote_url, false);
+  assert.equal(openrouter.features.youtube_url, false);
+  assert.equal(openrouter.features.telephony_audio_mime, false);
+
+  const polza = getCapabilities("gemini2", "polza");
+  assert.deepEqual(polza.modalities, []);
+  assert.deepEqual(polza.resolutionsByModality, { image: [], video: [], pdf: [] });
+  for (const feature of Object.values(polza.features)) {
+    assert.equal(feature, false);
+  }
+  assert.deepEqual(Object.keys(CAPABILITY_MATRIX).sort(), ["google", "openrouter", "polza"]);
+});
+
+test("resolveModelAlias принимает alias и provider model ID; supportingProviders считает фичи", () => {
+  assert.equal(resolveModelAlias("gemini2"), "gemini2");
+  assert.equal(resolveModelAlias("gemini-decision-2"), "gemini2");
+  assert.equal(resolveModelAlias("google/gemini-decision-2"), "gemini2");
+  assert.equal(resolveModelAlias("typesafe/jev-1.14"), "jev");
+  assert.equal(resolveModelAlias("unknown"), null);
+
+  assert.deepEqual(
+    supportingProviders("gemini2", (caps) => caps.modalities.includes("image")),
+    ["openrouter", "google"],
+  );
+  assert.deepEqual(
+    supportingProviders("gemini2", (caps) => caps.features.video_offsets),
+    ["google"],
+  );
+  assert.deepEqual(
+    supportingProviders("gemini2", (caps) => caps.resolutionsByModality.video.includes("ultra_high")),
+    [],
+  );
 });

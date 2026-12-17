@@ -1,4 +1,5 @@
 import type { ModelAlias, ProviderName } from "./types.js";
+import type { MediaResolution } from "./schema.js";
 
 export interface ModelPassport {
   alias: ModelAlias;
@@ -165,4 +166,230 @@ export function listModels(provider: ProviderName): ResolvedModel[] {
   return (Object.keys(MODEL_REGISTRY) as ModelAlias[])
     .filter((alias) => MODEL_REGISTRY[alias].providerModelIds[provider] !== undefined)
     .map((alias) => getModel(alias, provider));
+}
+
+// --- Capability matrix (provider, model) ------------------------------------
+
+export const CAPABILITY_MODALITIES = [
+  "text",
+  "image",
+  "audio",
+  "video",
+  "pdf",
+] as const;
+export type CapabilityModality = (typeof CAPABILITY_MODALITIES)[number];
+
+export const CAPABILITY_FEATURES = [
+  "video_offsets",
+  "video_fps",
+  "video_content_layers",
+  "youtube_url",
+  "remote_url",
+  "pdf_page_options",
+  "mixed_text_and_media",
+  "mixed_resolution_per_part",
+  "telephony_audio_mime",
+] as const;
+export type CapabilityFeature = (typeof CAPABILITY_FEATURES)[number];
+
+export type CapabilityFeatureMap = Readonly<Record<CapabilityFeature, boolean>>;
+
+export interface CapabilityResolutions {
+  image: readonly MediaResolution[];
+  video: readonly MediaResolution[];
+  pdf: readonly MediaResolution[];
+}
+
+export type ImageDetailValue = "low" | "high" | "auto";
+
+export interface ModelCapabilities {
+  provider: ProviderName;
+  /** Провайдерский ID модели — вторая часть ключа `(provider, model)`. */
+  modelId: string;
+  modalities: readonly CapabilityModality[];
+  resolutionsByModality: CapabilityResolutions;
+  features: CapabilityFeatureMap;
+  /**
+   * Явный маппинг `resolution` источника в `image_url.detail` OpenRouter.
+   * Подтверждён Step 0 только `low -> low`; остальные значения не объявляем.
+   */
+  imageDetail?: Partial<Record<MediaResolution, ImageDetailValue>>;
+  /** Модальности, для которых подтверждён remote HTTPS URL (Google: только image). */
+  remoteUrlModalities?: readonly CapabilityModality[];
+  /** Подтверждённые MIME-типы audio; вне списка preflight/адаптер отклоняют. */
+  audioMimeTypes?: readonly string[];
+}
+
+function noResolutions(): CapabilityResolutions {
+  return { image: [], video: [], pdf: [] };
+}
+
+function noFeatures(): CapabilityFeatureMap {
+  return Object.fromEntries(
+    CAPABILITY_FEATURES.map((feature) => [feature, false]),
+  ) as Record<CapabilityFeature, boolean>;
+}
+
+function textOnlyCapabilities(
+  provider: ProviderName,
+  modelId: string,
+): ModelCapabilities {
+  return {
+    provider,
+    modelId,
+    modalities: ["text"],
+    resolutionsByModality: noResolutions(),
+    features: noFeatures(),
+  };
+}
+
+function buildCapabilityMatrix(): Record<
+  ProviderName,
+  Record<string, ModelCapabilities>
+> {
+  const matrix: Record<ProviderName, Record<string, ModelCapabilities>> = {
+    polza: {},
+    openrouter: {},
+    google: {},
+  };
+  for (const alias of Object.keys(MODEL_REGISTRY) as ModelAlias[]) {
+    for (const provider of ["polza", "openrouter", "google"] as const) {
+      const modelId = MODEL_REGISTRY[alias].providerModelIds[provider];
+      if (modelId !== undefined && matrix[provider][modelId] === undefined) {
+        matrix[provider][modelId] = textOnlyCapabilities(provider, modelId);
+      }
+    }
+  }
+
+  matrix.google["gemini-decision-2"] = {
+    provider: "google",
+    modelId: "gemini-decision-2",
+    modalities: [...CAPABILITY_MODALITIES],
+    resolutionsByModality: {
+      image: ["low", "medium", "high", "ultra_high"],
+      video: ["low", "medium", "high"],
+      pdf: ["low", "medium", "high"],
+    },
+    features: {
+      video_offsets: true,
+      video_fps: true,
+      video_content_layers: true,
+      youtube_url: true,
+      remote_url: true,
+      pdf_page_options: true,
+      mixed_text_and_media: true,
+      mixed_resolution_per_part: true,
+      telephony_audio_mime: true,
+    },
+    // Step 0: HTTPS URL подтверждён только для image; YouTube — отдельно для video.
+    remoteUrlModalities: ["image"],
+    audioMimeTypes: [
+      "audio/wav",
+      "audio/x-wav",
+      "audio/wave",
+      "audio/mpeg",
+      "audio/mp3",
+      "audio/mp4",
+      "audio/m4a",
+      "audio/aac",
+      "audio/ogg",
+      "audio/opus",
+      "audio/flac",
+      "audio/aiff",
+      "audio/l16",
+    ],
+  };
+
+  matrix.openrouter["google/gemini-decision-2"] = {
+    provider: "openrouter",
+    modelId: "google/gemini-decision-2",
+    modalities: [...CAPABILITY_MODALITIES],
+    resolutionsByModality: {
+      image: ["low"],
+      video: [],
+      pdf: [],
+    },
+    features: {
+      video_offsets: false,
+      video_fps: false,
+      video_content_layers: false,
+      youtube_url: false,
+      remote_url: false,
+      pdf_page_options: false,
+      mixed_text_and_media: true,
+      mixed_resolution_per_part: false,
+      telephony_audio_mime: false,
+    },
+    imageDetail: { low: "low" },
+    remoteUrlModalities: [],
+    // Step 0: OpenRouter input_audio подтверждён только с format:"wav".
+    audioMimeTypes: ["audio/wav", "audio/x-wav", "audio/wave"],
+  };
+
+  // Polza: модели gemini-decision-2 ещё нет; все возможности консервативно false.
+  matrix.polza["google/gemini-decision-2"] = {
+    provider: "polza",
+    modelId: "google/gemini-decision-2",
+    modalities: [],
+    resolutionsByModality: noResolutions(),
+    features: noFeatures(),
+  };
+
+  return matrix;
+}
+
+export const CAPABILITY_MATRIX = buildCapabilityMatrix();
+
+export function getCapabilities(
+  alias: ModelAlias,
+  provider: ProviderName,
+): ModelCapabilities {
+  const model = getModel(alias, provider);
+  const capabilities = CAPABILITY_MATRIX[provider][model.modelId];
+  if (capabilities === undefined) {
+    throw new Error(
+      `Нет capability-матрицы для (${provider}, ${model.modelId})`,
+    );
+  }
+  return capabilities;
+}
+
+export function getCapabilitiesForPair(
+  provider: ProviderName,
+  modelId: string,
+): ModelCapabilities | undefined {
+  return CAPABILITY_MATRIX[provider]?.[modelId];
+}
+
+/**
+ * Провайдеры, поддерживающие модель-алиас и заданную проверку capability.
+ * Используется preflight-ошибкой `unsupported_capability` для подсказки.
+ */
+export function supportingProviders(
+  alias: ModelAlias,
+  predicate: (capabilities: ModelCapabilities) => boolean,
+): ProviderName[] {
+  const providers: ProviderName[] = [];
+  for (const provider of ["polza", "openrouter", "google"] as const) {
+    if (!providerSupportsModel(alias, provider)) continue;
+    const model = getModel(alias, provider);
+    const capabilities = CAPABILITY_MATRIX[provider][model.modelId];
+    if (capabilities !== undefined && predicate(capabilities)) {
+      providers.push(provider);
+    }
+  }
+  return providers;
+}
+
+/** Принимает алиас или провайдерский modelId и возвращает внутренний алиас. */
+export function resolveModelAlias(value: string): ModelAlias | null {
+  if ((Object.keys(MODEL_REGISTRY) as ModelAlias[]).includes(value as ModelAlias)) {
+    return value as ModelAlias;
+  }
+  for (const alias of Object.keys(MODEL_REGISTRY) as ModelAlias[]) {
+    if (Object.values(MODEL_REGISTRY[alias].providerModelIds).includes(value)) {
+      return alias;
+    }
+  }
+  return null;
 }

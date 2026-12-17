@@ -19,12 +19,19 @@ import {
 import path from "node:path";
 import {
   mediaOptionIssues,
+  type MediaInputPart,
   type MediaKind,
   type MediaResolution,
   type MediaSource,
   type PdfLayer,
   type VideoLayer,
 } from "./schema.js";
+import {
+  UrlValidationError,
+  isYouTubeUrl,
+  validateRemoteUrl,
+  type HostLookup,
+} from "./url.js";
 
 // --- ContentPart (contracts.md §2) ------------------------------------------
 
@@ -35,46 +42,64 @@ export interface TextPart {
 
 export interface ImagePart {
   type: "image";
-  /** Путь относительно DECIDE_ALLOWED_ROOT (прямые слэши), не абсолютный. */
-  path: string;
+  /** Путь относительно DECIDE_ALLOWED_ROOT (прямые слэши); отсутствует у URL-части. */
+  path?: string;
+  /** Публичный HTTPS URL; взаимоисключающе с path. */
+  url?: string;
   mimeType: string;
-  bytes: number;
+  /** Размер локального файла; у URL-части неизвестен. */
+  bytes?: number;
   resolution?: MediaResolution;
-  /** SHA-256 байт файла. */
+  /** SHA-256 байт файла (или SHA-256 URL для удалённой части). */
   contentHash: string;
-  /** Необязательная длительность (у изображений обычно не используется). */
   durationSec?: number;
 }
 
 export interface AudioPart {
   type: "audio";
-  path: string;
+  path?: string;
+  url?: string;
   mimeType: string;
-  bytes: number;
+  bytes?: number;
+  sampleRate?: number;
+  channels?: number;
   contentHash: string;
   durationSec?: number;
 }
 
 export interface VideoPart {
   type: "video";
-  path: string;
+  path?: string;
+  url?: string;
   mimeType: string;
-  bytes: number;
+  bytes?: number;
   resolution?: MediaResolution;
   fps?: number;
+  /** Legacy-алиас `content_layers`; нормализатор заполняет оба поля. */
   layers?: VideoLayer[];
+  content_layers?: VideoLayer[];
+  start_offset?: string;
+  end_offset?: string;
   contentHash: string;
   durationSec?: number;
 }
 
 export interface PdfPart {
   type: "pdf";
-  path: string;
+  path?: string;
+  url?: string;
   mimeType: string;
-  bytes: number;
+  bytes?: number;
   resolution?: MediaResolution;
+  /** Legacy-алиас `content_layers`; нормализатор заполняет оба поля. */
   layers?: PdfLayer[];
+  content_layers?: PdfLayer[];
   pages?: { start?: number; end?: number };
+  page_options?: {
+    content_layers?: PdfLayer[];
+    start_page?: number;
+    end_page?: number;
+  };
   contentHash: string;
   pageCount?: number;
 }
@@ -108,6 +133,7 @@ export function isMediaPart(part: ContentPart): boolean {
 
 export type MediaErrorCode =
   | "invalid_mime_type"
+  | "invalid_url"
   | "media_too_large"
   | "invalid_source"
   | "path_outside_root"
@@ -136,6 +162,8 @@ export interface ReadMediaSourceOptions {
   allowedRoot: string;
   /** Переопределение лимита байтов (тесты и предохранитель). */
   maxMediaBytes?: number;
+  /** Подмена DNS-lookup для SSRF-проверки URL (тесты без сети). */
+  lookupHost?: HostLookup;
 }
 
 // --- Безопасность путей -----------------------------------------------------
@@ -481,7 +509,17 @@ export function detectMediaMime(
   buffer: Buffer,
   filePath?: string,
 ): { kind: MediaKind; mimeType: string } {
-  const detected = detectMime(buffer);
+  let detected: DetectedMedia | null = detectMime(buffer);
+  if (detected === null && filePath !== undefined) {
+    const extension = path.extname(filePath).toLowerCase();
+    if (extension === ".l16" || extension === ".pcm") {
+      detected = {
+        kind: "audio",
+        mimeType: "audio/l16",
+        extensions: ["l16", "pcm"],
+      };
+    }
+  }
   if (detected === null) {
     const reason = buffer.length === 0 ? "файл пуст" : "неизвестная сигнатура";
     throw new MediaError(
@@ -552,17 +590,29 @@ function formatBytes(bytes: number): string {
 function describeMedia(
   kind: MediaKind,
   mimeType: string,
-  bytes: number,
+  bytes: number | undefined,
   options: {
+    url?: string;
     resolution?: MediaResolution;
     fps?: number;
     layers?: VideoLayer[] | PdfLayer[];
     pages?: { start?: number; end?: number };
+    page_options?: {
+      content_layers?: PdfLayer[];
+      start_page?: number;
+      end_page?: number;
+    };
+    start_offset?: string;
+    end_offset?: string;
+    sample_rate?: number;
+    channels?: number;
     durationSec?: number | null;
     pageCount?: number;
   },
 ): string {
-  const tokens = ["[media", mimeType, formatBytes(bytes)];
+  const tokens = ["[media", mimeType];
+  if (bytes !== undefined) tokens.push(formatBytes(bytes));
+  if (options.url !== undefined) tokens.push("url");
   if (options.resolution !== undefined) tokens.push(options.resolution);
   if (options.fps !== undefined) tokens.push(`fps=${options.fps}`);
   if (options.layers !== undefined) {
@@ -572,6 +622,19 @@ function describeMedia(
     tokens.push(
       `pages=${options.pages.start ?? 1}-${options.pages.end ?? ""}`,
     );
+  }
+  if (options.page_options?.content_layers !== undefined) {
+    tokens.push(`page_layers=${options.page_options.content_layers.join("+")}`);
+  }
+  if (options.start_offset !== undefined) {
+    tokens.push(`start=${options.start_offset}`);
+  }
+  if (options.end_offset !== undefined) tokens.push(`end=${options.end_offset}`);
+  if (options.sample_rate !== undefined) {
+    tokens.push(`rate=${options.sample_rate}`);
+  }
+  if (options.channels !== undefined) {
+    tokens.push(`channels=${options.channels}`);
   }
   if (
     (kind === "audio" || kind === "video") &&
@@ -634,14 +697,127 @@ interface MediaSourceItem {
   contentHash: string;
 }
 
+interface MediaPartOptions {
+  resolution?: MediaResolution;
+  fps?: number;
+  layers?: VideoLayer[] | PdfLayer[];
+  content_layers?: VideoLayer[] | PdfLayer[];
+  pages?: { start?: number; end?: number };
+  page_options?: {
+    content_layers?: PdfLayer[];
+    start_page?: number;
+    end_page?: number;
+  };
+  start_offset?: string;
+  end_offset?: string;
+  sample_rate?: number;
+  channels?: number;
+}
+
+function optionsFromSource(source: MediaSource): MediaPartOptions {
+  return {
+    ...(source.resolution !== undefined ? { resolution: source.resolution } : {}),
+    ...(source.fps !== undefined ? { fps: source.fps } : {}),
+    ...(source.layers !== undefined ? { layers: source.layers } : {}),
+    ...(source.content_layers !== undefined
+      ? { content_layers: source.content_layers }
+      : {}),
+    ...(source.pages !== undefined ? { pages: source.pages } : {}),
+    ...(source.page_options !== undefined
+      ? { page_options: source.page_options }
+      : {}),
+    ...(source.start_offset !== undefined
+      ? { start_offset: source.start_offset }
+      : {}),
+    ...(source.end_offset !== undefined ? { end_offset: source.end_offset } : {}),
+    ...(source.sample_rate !== undefined
+      ? { sample_rate: source.sample_rate }
+      : {}),
+    ...(source.channels !== undefined ? { channels: source.channels } : {}),
+  };
+}
+
+function optionsFromPart(part: MediaInputPart): MediaPartOptions {
+  if (part.type === "text") return {};
+  return {
+    ...(part.type !== "audio" && part.resolution !== undefined
+      ? { resolution: part.resolution }
+      : {}),
+    ...(part.type === "video" && part.fps !== undefined ? { fps: part.fps } : {}),
+    ...("layers" in part && part.layers !== undefined
+      ? { layers: part.layers }
+      : {}),
+    ...("content_layers" in part && part.content_layers !== undefined
+      ? { content_layers: part.content_layers }
+      : {}),
+    ...(part.type === "pdf" && part.pages !== undefined
+      ? { pages: part.pages }
+      : {}),
+    ...(part.type === "pdf" && part.page_options !== undefined
+      ? { page_options: part.page_options }
+      : {}),
+    ...(part.type === "video" && part.start_offset !== undefined
+      ? { start_offset: part.start_offset }
+      : {}),
+    ...(part.type === "video" && part.end_offset !== undefined
+      ? { end_offset: part.end_offset }
+      : {}),
+    ...(part.type === "audio" && part.sample_rate !== undefined
+      ? { sample_rate: part.sample_rate }
+      : {}),
+    ...(part.type === "audio" && part.channels !== undefined
+      ? { channels: part.channels }
+      : {}),
+  };
+}
+
+function effectiveVideoLayers(options: MediaPartOptions): VideoLayer[] | undefined {
+  return (
+    (options.content_layers as VideoLayer[] | undefined) ??
+    (options.layers as VideoLayer[] | undefined)
+  );
+}
+
+function effectivePdfLayers(options: MediaPartOptions): PdfLayer[] | undefined {
+  return (
+    (options.content_layers as PdfLayer[] | undefined) ??
+    (options.layers as PdfLayer[] | undefined) ??
+    options.page_options?.content_layers
+  );
+}
+
+function effectivePdfPages(
+  options: MediaPartOptions,
+): { start?: number; end?: number } | undefined {
+  if (options.pages !== undefined) return options.pages;
+  const start = options.page_options?.start_page;
+  const end = options.page_options?.end_page;
+  if (start === undefined && end === undefined) return undefined;
+  return { ...(start !== undefined ? { start } : {}), ...(end !== undefined ? { end } : {}) };
+}
+
+function normalizedPdfPageOptions(
+  options: MediaPartOptions,
+): PdfPart["page_options"] | undefined {
+  const layers = effectivePdfLayers(options);
+  const pages = effectivePdfPages(options);
+  if (layers === undefined && pages === undefined) return undefined;
+  const pageOptions: NonNullable<PdfPart["page_options"]> = {};
+  if (layers !== undefined) pageOptions.content_layers = [...layers];
+  if (pages?.start !== undefined) pageOptions.start_page = pages.start;
+  if (pages?.end !== undefined) pageOptions.end_page = pages.end;
+  return pageOptions;
+}
+
 function processMediaPath(
   inputPath: string,
-  source: MediaSource,
-  options: ReadMediaSourceOptions,
+  expectedKind: MediaKind | undefined,
+  options: MediaPartOptions,
+  readOptions: ReadMediaSourceOptions,
   seqIndex: number,
   used: Set<string>,
 ): MediaSourceItem {
-  const absolute = resolveMediaPath(inputPath, options.allowedRoot);
+  const absolute = resolveMediaPath(inputPath, readOptions.allowedRoot);
 
   let size: number;
   try {
@@ -652,30 +828,27 @@ function processMediaPath(
     size = stat.size;
   } catch (error) {
     if (error instanceof MediaError) throw error;
-    throw new MediaError(
-      "source_not_found",
-      `Файл не найден: ${inputPath}`,
-    );
+    throw new MediaError("source_not_found", `Файл не найден: ${inputPath}`);
   }
 
   const header = readHeader(absolute, size);
   const detected = detectMediaMime(header, inputPath);
-  if (source.kind !== undefined && source.kind !== detected.kind) {
+  if (expectedKind !== undefined && expectedKind !== detected.kind) {
     throw new MediaError(
       "invalid_mime_type",
-      `kind=${source.kind} не совпадает с фактическим видом ${detected.kind} (${detected.mimeType}): ${inputPath}`,
+      `kind=${expectedKind} не совпадает с фактическим видом ${detected.kind} (${detected.mimeType}): ${inputPath}`,
     );
   }
   const kind = detected.kind;
   const mimeType = detected.mimeType;
 
-  for (const issue of mediaOptionIssues(kind, source)) {
+  for (const issue of mediaOptionIssues(kind, options)) {
     throw new MediaError("invalid_source", issue.message);
   }
 
   const defaultLimit =
     kind === "pdf" ? MAX_PDF_BYTES_DEFAULT : MAX_MEDIA_BYTES_DEFAULT;
-  const limit = options.maxMediaBytes ?? defaultLimit;
+  const limit = readOptions.maxMediaBytes ?? defaultLimit;
   if (size > limit) {
     throw new MediaError(
       "media_too_large",
@@ -695,20 +868,15 @@ function processMediaPath(
 
   const bytes = buffer.length;
   const contentHash = createHash("sha256").update(buffer).digest("hex");
-  const ref = relativeMediaRef(options.allowedRoot, absolute);
-
+  const ref = relativeMediaRef(readOptions.allowedRoot, absolute);
   const durationSec =
-    kind === "audio" || kind === "video"
-      ? probeDurationSec(absolute)
-      : null;
+    kind === "audio" || kind === "video" ? probeDurationSec(absolute) : null;
   const pageCount = kind === "pdf" ? countPdfPages(buffer) : undefined;
-
-  const layers =
-    kind === "video"
-      ? (source.layers as VideoLayer[] | undefined)
-      : kind === "pdf"
-        ? (source.layers as PdfLayer[] | undefined)
-        : undefined;
+  const videoLayers = kind === "video" ? effectiveVideoLayers(options) : undefined;
+  const pdfLayers = kind === "pdf" ? effectivePdfLayers(options) : undefined;
+  const pdfPages = kind === "pdf" ? effectivePdfPages(options) : undefined;
+  const pdfPageOptions =
+    kind === "pdf" ? normalizedPdfPageOptions(options) : undefined;
 
   let part: ContentPart;
   switch (kind) {
@@ -720,9 +888,7 @@ function processMediaPath(
         bytes,
         contentHash,
       };
-      if (source.resolution !== undefined) {
-        imagePart.resolution = source.resolution;
-      }
+      if (options.resolution !== undefined) imagePart.resolution = options.resolution;
       part = imagePart;
       break;
     }
@@ -734,6 +900,12 @@ function processMediaPath(
         bytes,
         contentHash,
       };
+      if (options.sample_rate !== undefined) audioPart.sampleRate = options.sample_rate;
+      if (options.channels !== undefined) audioPart.channels = options.channels;
+      if (mimeType === "audio/l16") {
+        audioPart.sampleRate = audioPart.sampleRate ?? 16000;
+        audioPart.channels = audioPart.channels ?? 1;
+      }
       if (durationSec !== null) audioPart.durationSec = durationSec;
       part = audioPart;
       break;
@@ -746,11 +918,16 @@ function processMediaPath(
         bytes,
         contentHash,
       };
-      if (source.resolution !== undefined) {
-        videoPart.resolution = source.resolution;
+      if (options.resolution !== undefined) videoPart.resolution = options.resolution;
+      if (options.fps !== undefined) videoPart.fps = options.fps;
+      if (videoLayers !== undefined) {
+        videoPart.layers = [...videoLayers];
+        videoPart.content_layers = [...videoLayers];
       }
-      if (source.fps !== undefined) videoPart.fps = source.fps;
-      if (layers !== undefined) videoPart.layers = layers as VideoLayer[];
+      if (options.start_offset !== undefined) {
+        videoPart.start_offset = options.start_offset;
+      }
+      if (options.end_offset !== undefined) videoPart.end_offset = options.end_offset;
       if (durationSec !== null) videoPart.durationSec = durationSec;
       part = videoPart;
       break;
@@ -764,34 +941,46 @@ function processMediaPath(
         contentHash,
         pageCount,
       };
-      if (source.resolution !== undefined) {
-        pdfPart.resolution = source.resolution;
+      if (options.resolution !== undefined) pdfPart.resolution = options.resolution;
+      if (pdfLayers !== undefined) {
+        pdfPart.layers = [...pdfLayers];
+        pdfPart.content_layers = [...pdfLayers];
       }
-      if (layers !== undefined) pdfPart.layers = layers as PdfLayer[];
-      if (source.pages !== undefined) pdfPart.pages = source.pages;
+      if (pdfPages !== undefined) pdfPart.pages = pdfPages;
+      if (pdfPageOptions !== undefined) pdfPart.page_options = pdfPageOptions;
       part = pdfPart;
       break;
     }
   }
 
-  const meta: Record<string, unknown> = {
-    path: ref,
-    kind,
-    mimeType,
-    bytes,
-  };
-  if (source.resolution !== undefined) meta.resolution = source.resolution;
-  if (source.fps !== undefined) meta.fps = source.fps;
-  if (layers !== undefined) meta.layers = layers;
-  if (source.pages !== undefined) meta.pages = source.pages;
+  const meta: Record<string, unknown> = { path: ref, kind, mimeType, bytes };
+  if (options.resolution !== undefined) meta.resolution = options.resolution;
+  if (options.fps !== undefined) meta.fps = options.fps;
+  if (videoLayers !== undefined) meta.layers = videoLayers;
+  if (pdfLayers !== undefined) meta.layers = pdfLayers;
+  if (videoLayers !== undefined) meta.content_layers = videoLayers;
+  if (pdfLayers !== undefined) meta.content_layers = pdfLayers;
+  if (options.start_offset !== undefined) meta.start_offset = options.start_offset;
+  if (options.end_offset !== undefined) meta.end_offset = options.end_offset;
+  if (pdfPages !== undefined) meta.pages = pdfPages;
+  if (pdfPageOptions !== undefined) meta.page_options = pdfPageOptions;
+  if (kind === "audio" && part.type === "audio") {
+    if (part.sampleRate !== undefined) meta.sample_rate = part.sampleRate;
+    if (part.channels !== undefined) meta.channels = part.channels;
+  }
   if (kind === "audio" || kind === "video") meta.durationSec = durationSec;
   if (kind === "pdf") meta.pageCount = pageCount;
 
   const content = describeMedia(kind, mimeType, bytes, {
-    resolution: source.resolution,
-    fps: source.fps,
-    layers,
-    pages: source.pages,
+    resolution: options.resolution,
+    fps: options.fps,
+    layers: kind === "video" ? videoLayers : pdfLayers,
+    pages: pdfPages,
+    page_options: pdfPageOptions,
+    start_offset: options.start_offset,
+    end_offset: options.end_offset,
+    sample_rate: kind === "audio" && part.type === "audio" ? part.sampleRate : undefined,
+    channels: kind === "audio" && part.type === "audio" ? part.channels : undefined,
     durationSec,
     pageCount,
   });
@@ -807,36 +996,423 @@ function processMediaPath(
   };
 }
 
-/**
- * Читает `MediaSource` в `SourceItem[]`: один элемент на путь, без base64/байтов,
- * с `ContentPart` (путь относительно корня, MIME, размер, настройки, хэш).
- */
-export function readMediaSource(
-  source: MediaSource,
-  options: ReadMediaSourceOptions,
-): MediaSourceItem[] {
-  const hasPath = source.path !== undefined;
-  const hasPaths = source.paths !== undefined;
-  if (hasPath === hasPaths) {
+function inferKindFromUrl(url: URL): MediaKind | null {
+  if (isYouTubeUrl(url.toString())) return "video";
+  const extension = path.extname(url.pathname).toLowerCase().replace(/^\./, "");
+  if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif"].includes(extension)) return "image";
+  // webm/mpeg/mp4 бывают видео-контейнерами: для legacy URL без kind считаем их video.
+  if (["mp4", "mov", "avi", "webm", "mpeg", "mpg", "wmv", "flv", "3gp", "3g2"].includes(extension)) return "video";
+  if (["wav", "mp3", "m4a", "aac", "ogg", "flac", "opus", "l16", "pcm", "aiff", "aif"].includes(extension)) return "audio";
+  if (extension === "pdf") return "pdf";
+  return null;
+}
+
+function inferMimeForUrl(url: URL, kind: MediaKind): string {
+  if (kind === "video" && isYouTubeUrl(url.toString())) return "video/mp4";
+  const extension = path.extname(url.pathname).toLowerCase().replace(/^\./, "");
+  const map: Record<string, string> = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    webp: "image/webp",
+    gif: "image/gif",
+    bmp: "image/bmp",
+    tif: "image/tiff",
+    tiff: "image/tiff",
+    heic: "image/heic",
+    heif: "image/heif",
+    wav: "audio/wav",
+    mp3: "audio/mpeg",
+    mpeg: kind === "video" ? "video/mpeg" : "audio/mpeg",
+    m4a: "audio/mp4",
+    aac: "audio/aac",
+    ogg: "audio/ogg",
+    flac: "audio/flac",
+    opus: "audio/opus",
+    webm: kind === "video" ? "video/webm" : "audio/webm",
+    l16: "audio/l16",
+    pcm: "audio/l16",
+    aiff: "audio/aiff",
+    aif: "audio/aiff",
+    mp4: kind === "audio" ? "audio/mp4" : "video/mp4",
+    mov: "video/quicktime",
+    avi: "video/x-msvideo",
+    mpg: "video/mpeg",
+    wmv: "video/x-ms-wmv",
+    flv: "video/x-flv",
+    "3gp": "video/3gpp",
+    "3g2": "video/3gpp",
+    pdf: "application/pdf",
+  };
+  const mapped = map[extension];
+  if (mapped !== undefined) return mapped;
+  switch (kind) {
+    case "image":
+      return "image/jpeg";
+    case "audio":
+      return "audio/wav";
+    case "video":
+      return "video/mp4";
+    case "pdf":
+      return "application/pdf";
+  }
+}
+
+async function processRemoteMedia(
+  kind: MediaKind,
+  rawUrl: string,
+  options: MediaPartOptions,
+  readOptions: ReadMediaSourceOptions,
+  seqIndex: number,
+  used: Set<string>,
+  prevalidatedUrl?: URL,
+): Promise<MediaSourceItem> {
+  let url: URL;
+  if (prevalidatedUrl !== undefined) {
+    url = prevalidatedUrl;
+  } else {
+    try {
+      url = await validateRemoteUrl(rawUrl, readOptions.lookupHost);
+    } catch (error) {
+      if (error instanceof UrlValidationError) {
+        throw new MediaError("invalid_url", error.message);
+      }
+      throw error;
+    }
+  }
+  if (isYouTubeUrl(url.toString()) && kind !== "video") {
     throw new MediaError(
-      "invalid_source",
-      "media: укажите ровно одно из полей path или paths",
+      "invalid_url",
+      "YouTube URL допустим только для video-части",
     );
   }
-  const inputPaths = source.paths ?? [source.path as string];
-  if (inputPaths.length === 0) {
-    throw new MediaError("invalid_source", "media: paths не может быть пустым");
+  const inferredUrlKind = inferKindFromUrl(url);
+  const extension = path.extname(url.pathname).toLowerCase().replace(/^\./, "");
+  const ambiguousAudioVideo =
+    ["mp4", "mpeg", "webm"].includes(extension) &&
+    (kind === "audio" || kind === "video");
+  if (
+    inferredUrlKind !== null &&
+    inferredUrlKind !== kind &&
+    !ambiguousAudioVideo
+  ) {
+    throw new MediaError(
+      "invalid_mime_type",
+      `kind=${kind} не совпадает с расширением URL .${extension} (${inferredUrlKind})`,
+    );
   }
+  for (const issue of mediaOptionIssues(kind, options)) {
+    throw new MediaError("invalid_source", issue.message);
+  }
+  const mimeType = inferMimeForUrl(url, kind);
+  const normalizedUrl = rawUrl.trim();
+  const contentHash = createHash("sha256").update(normalizedUrl).digest("hex");
+  const videoLayers = kind === "video" ? effectiveVideoLayers(options) : undefined;
+  const pdfLayers = kind === "pdf" ? effectivePdfLayers(options) : undefined;
+  const pdfPages = kind === "pdf" ? effectivePdfPages(options) : undefined;
+  const pdfPageOptions =
+    kind === "pdf" ? normalizedPdfPageOptions(options) : undefined;
 
-  // Явный kind позволяет отловить несовместимые настройки до чтения файла.
-  if (source.kind !== undefined) {
-    for (const issue of mediaOptionIssues(source.kind, source)) {
-      throw new MediaError("invalid_source", issue.message);
+  let part: ContentPart;
+  switch (kind) {
+    case "image": {
+      const imagePart: ImagePart = {
+        type: "image",
+        url: normalizedUrl,
+        mimeType,
+        contentHash,
+      };
+      if (options.resolution !== undefined) imagePart.resolution = options.resolution;
+      part = imagePart;
+      break;
+    }
+    case "audio": {
+      const audioPart: AudioPart = {
+        type: "audio",
+        url: normalizedUrl,
+        mimeType,
+        contentHash,
+      };
+      if (options.sample_rate !== undefined) audioPart.sampleRate = options.sample_rate;
+      if (options.channels !== undefined) audioPart.channels = options.channels;
+      if (mimeType === "audio/l16") {
+        audioPart.sampleRate = audioPart.sampleRate ?? 16000;
+        audioPart.channels = audioPart.channels ?? 1;
+      }
+      part = audioPart;
+      break;
+    }
+    case "video": {
+      const videoPart: VideoPart = {
+        type: "video",
+        url: normalizedUrl,
+        mimeType,
+        contentHash,
+      };
+      if (options.resolution !== undefined) videoPart.resolution = options.resolution;
+      if (options.fps !== undefined) videoPart.fps = options.fps;
+      if (videoLayers !== undefined) {
+        videoPart.layers = [...videoLayers];
+        videoPart.content_layers = [...videoLayers];
+      }
+      if (options.start_offset !== undefined) {
+        videoPart.start_offset = options.start_offset;
+      }
+      if (options.end_offset !== undefined) videoPart.end_offset = options.end_offset;
+      part = videoPart;
+      break;
+    }
+    case "pdf": {
+      const pdfPart: PdfPart = {
+        type: "pdf",
+        url: normalizedUrl,
+        mimeType,
+        contentHash,
+      };
+      if (options.resolution !== undefined) pdfPart.resolution = options.resolution;
+      if (pdfLayers !== undefined) {
+        pdfPart.layers = [...pdfLayers];
+        pdfPart.content_layers = [...pdfLayers];
+      }
+      if (pdfPages !== undefined) pdfPart.pages = pdfPages;
+      if (pdfPageOptions !== undefined) pdfPart.page_options = pdfPageOptions;
+      part = pdfPart;
+      break;
     }
   }
 
+  const meta: Record<string, unknown> = { url: normalizedUrl, kind, mimeType };
+  if (options.resolution !== undefined) meta.resolution = options.resolution;
+  if (options.fps !== undefined) meta.fps = options.fps;
+  if (kind === "video") {
+    if (videoLayers !== undefined) meta.layers = videoLayers;
+    if (videoLayers !== undefined) meta.content_layers = videoLayers;
+    if (options.start_offset !== undefined) meta.start_offset = options.start_offset;
+    if (options.end_offset !== undefined) meta.end_offset = options.end_offset;
+  }
+  if (kind === "pdf") {
+    if (pdfLayers !== undefined) meta.layers = pdfLayers;
+    if (pdfLayers !== undefined) meta.content_layers = pdfLayers;
+    if (pdfPages !== undefined) meta.pages = pdfPages;
+    if (pdfPageOptions !== undefined) meta.page_options = pdfPageOptions;
+  }
+  if (kind === "audio" && part.type === "audio") {
+    if (part.sampleRate !== undefined) meta.sample_rate = part.sampleRate;
+    if (part.channels !== undefined) meta.channels = part.channels;
+  }
+
+  const content = describeMedia(kind, mimeType, undefined, {
+    url: normalizedUrl,
+    resolution: options.resolution,
+    fps: options.fps,
+    layers: kind === "video" ? videoLayers : pdfLayers,
+    pages: pdfPages,
+    page_options: pdfPageOptions,
+    start_offset: options.start_offset,
+    end_offset: options.end_offset,
+    sample_rate: kind === "audio" && part.type === "audio" ? part.sampleRate : undefined,
+    channels: kind === "audio" && part.type === "audio" ? part.channels : undefined,
+  });
+
+  return {
+    id: uniqueId(normalizedUrl, used),
+    content,
+    seqIndex,
+    sourceRef: normalizedUrl,
+    meta,
+    parts: [part],
+    contentHash,
+  };
+}
+
+async function processMixedParts(
+  inputParts: MediaInputPart[],
+  readOptions: ReadMediaSourceOptions,
+): Promise<MediaSourceItem> {
   const used = new Set<string>();
-  return inputPaths.map((inputPath, index) =>
-    processMediaPath(inputPath, source, options, index, used),
-  );
+  // Сохраняем порядок чередования частей ровно как передал пользователь.
+  const ordered = inputParts;
+  const normalizedParts: ContentPart[] = [];
+  const contentChunks: string[] = [];
+  const hashes: string[] = [];
+  let firstSourceRef: string | null = null;
+  const mediaKinds = new Set<MediaKind>();
+
+  for (const [index, inputPart] of ordered.entries()) {
+    if (inputPart.type === "text") {
+      let text: string;
+      if (inputPart.text !== undefined) {
+        text = inputPart.text;
+      } else {
+        const absolute = resolveMediaPath(
+          inputPart.path as string,
+          readOptions.allowedRoot,
+        );
+        let size: number;
+        try {
+          const stat = statSync(absolute);
+          if (!stat.isFile()) {
+            throw new MediaError("invalid_source", `Не файл: ${inputPart.path}`);
+          }
+          size = stat.size;
+        } catch (error) {
+          if (error instanceof MediaError) throw error;
+          throw new MediaError(
+            "source_not_found",
+            `Файл не найден: ${inputPart.path}`,
+          );
+        }
+        const limit = readOptions.maxMediaBytes ?? MAX_MEDIA_BYTES_DEFAULT;
+        if (size > limit) {
+          throw new MediaError(
+            "media_too_large",
+            `Текстовая часть ${inputPart.path} (${size} байт) превышает лимит ${limit} байт`,
+          );
+        }
+        try {
+          text = readFileSync(absolute, "utf8");
+        } catch (error) {
+          throw new MediaError(
+            "source_read_failed",
+            `Не удалось прочитать текстовую часть: ${(error as Error).message}`,
+          );
+        }
+        if (text.includes("\u0000")) {
+          throw new MediaError(
+            "invalid_mime_type",
+            "Текстовая часть содержит бинарные данные",
+          );
+        }
+        if (firstSourceRef === null) {
+          firstSourceRef = relativeMediaRef(readOptions.allowedRoot, absolute);
+        }
+      }
+      const part: ContentPart = { type: "text", text };
+      normalizedParts.push(part);
+      contentChunks.push(text);
+      hashes.push(createHash("sha256").update(text, "utf8").digest("hex"));
+      continue;
+    }
+
+    const options = optionsFromPart(inputPart);
+    if (inputPart.path !== undefined) {
+      const item = processMediaPath(
+        inputPart.path,
+        inputPart.type,
+        options,
+        readOptions,
+        index,
+        used,
+      );
+      normalizedParts.push(...item.parts);
+      contentChunks.push(item.content);
+      hashes.push(item.contentHash);
+      mediaKinds.add(inputPart.type);
+      if (firstSourceRef === null) firstSourceRef = item.sourceRef;
+    } else {
+      const item = await processRemoteMedia(
+        inputPart.type,
+        inputPart.url as string,
+        options,
+        readOptions,
+        index,
+        used,
+      );
+      normalizedParts.push(...item.parts);
+      contentChunks.push(item.content);
+      hashes.push(item.contentHash);
+      mediaKinds.add(inputPart.type);
+      if (firstSourceRef === null) firstSourceRef = item.sourceRef;
+    }
+  }
+
+  const content = contentChunks.join("\n");
+  const contentHash = createHash("sha256").update(hashes.join(":"), "utf8").digest("hex");
+  const kind = mediaKinds.size === 1 ? ([...mediaKinds][0] as MediaKind) : mediaKinds.size > 1 ? "mixed" : "text";
+  return {
+    id: uniqueId("media", used),
+    content,
+    seqIndex: 0,
+    sourceRef: firstSourceRef,
+    meta: {
+      kind,
+      parts: normalizedParts,
+      part_types: normalizedParts.map((part) => part.type),
+      mixedParts: true,
+    },
+    parts: normalizedParts,
+    contentHash,
+  };
+}
+
+/**
+ * Читает `MediaSource` в `SourceItem[]`: legacy path/paths/url/urls дают один
+ * элемент на файл/URL; `parts` — один упорядоченный mixed-элемент (text→media).
+ * В `parts`/`meta` только пути/URL/метаданные, без base64 и байтов.
+ */
+export async function readMediaSource(
+  source: MediaSource,
+  options: ReadMediaSourceOptions,
+): Promise<MediaSourceItem[]> {
+  if (source.parts !== undefined) {
+    return [await processMixedParts(source.parts, options)];
+  }
+
+  const baseOptions = optionsFromSource(source);
+  const used = new Set<string>();
+  const localEntries = source.paths ?? (source.path !== undefined ? [source.path] : null);
+  if (localEntries !== null) {
+    if (source.kind !== undefined) {
+      for (const issue of mediaOptionIssues(source.kind, baseOptions)) {
+        throw new MediaError("invalid_source", issue.message);
+      }
+    }
+    return localEntries.map((inputPath, index) =>
+      processMediaPath(inputPath, source.kind, baseOptions, options, index, used),
+    );
+  }
+
+  const remoteEntries =
+    source.urls ?? (source.url !== undefined ? [source.url] : null);
+  if (remoteEntries === null) {
+    throw new MediaError(
+      "invalid_source",
+      "media: укажите ровно одно из полей path, paths, url, urls или parts",
+    );
+  }
+  const items: MediaSourceItem[] = [];
+  for (const [index, rawUrl] of remoteEntries.entries()) {
+    let kind = source.kind;
+    let prevalidatedUrl: URL | undefined;
+    if (kind === undefined) {
+      try {
+        prevalidatedUrl = await validateRemoteUrl(rawUrl, options.lookupHost);
+      } catch (error) {
+        if (error instanceof UrlValidationError) {
+          throw new MediaError("invalid_url", error.message);
+        }
+        throw error;
+      }
+      const inferred = inferKindFromUrl(prevalidatedUrl);
+      if (inferred === null) {
+        throw new MediaError(
+          "invalid_source",
+          "media: для URL укажите kind или используйте URL с известным расширением",
+        );
+      }
+      kind = inferred;
+    }
+    items.push(
+      await processRemoteMedia(
+        kind,
+        rawUrl,
+        baseOptions,
+        options,
+        index,
+        used,
+        prevalidatedUrl,
+      ),
+    );
+  }
+  return items;
 }

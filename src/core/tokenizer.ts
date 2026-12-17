@@ -78,34 +78,37 @@ export function safeRequestLimit(contextWindow: number): number {
   return Math.floor(contextWindow * SAFE_WINDOW_RATIO);
 }
 
-// --- Медиа-токенизатор (Step 0 Gemini Decision 2, 2026-12-16) -----------------
+// --- Медиа-токенизатор (Step 0 Gemini Decision 2, 2026-12-17) -------------
 //
-// Для неизвестных/непроверенных настроек оценка обязана быть верхней, а не занижать
-// бюджет. Точные замеры: image low 256, medium 529; audio 30–52 ток/с;
-// video low ≈64 ток/кадр (консервативно 70), high 280; PDF — docs-only 266/520.
+// Калибровка по живым замерам docs/verification/step0-multimodal-full-2026-12-17.md:
+// image low/medium/high/ultra_high = 256/529/1089/2209; видео low=64 кадр,
+// high=256 кадр (medium — линейная интерполяция 160); видео-аудио — верхняя
+// граница 52 tok/s; standalone audio/wav|l16 ~30.3 tok/s (31 — с запасом);
+// PDF page_image 260/532/1080 на страницу (low/medium/high), page_text не даёт
+// image-токенов. URL-картинки неизвестного размера получают запас ×1.25.
 
 export const IMAGE_TOKENS_LOW = 256;
 export const IMAGE_TOKENS_MEDIUM = 529;
-/** high/ultra_high в Step 0 не измерялись: 4× medium как консервативный запас. */
-export const IMAGE_TOKENS_HIGH = 4 * IMAGE_TOKENS_MEDIUM;
-export const IMAGE_TOKENS_ULTRA_HIGH = IMAGE_TOKENS_HIGH;
+export const IMAGE_TOKENS_HIGH = 1089;
+export const IMAGE_TOKENS_ULTRA_HIGH = 2209;
+export const URL_IMAGE_CONSERVATIVE_FACTOR = 1.25;
 
 export const AUDIO_TOKENS_PER_SECOND_MIN = 30;
 export const AUDIO_TOKENS_PER_SECOND_MAX = 52;
-/** Консервативная верхняя граница диапазона 30–52 ток/с. */
 export const AUDIO_TOKENS_PER_SECOND = AUDIO_TOKENS_PER_SECOND_MAX;
+export const STANDALONE_AUDIO_TOKENS_PER_SECOND = 31;
 
 export const VIDEO_FRAME_TOKENS_LOW_MEASURED = 64;
-export const VIDEO_FRAME_TOKENS_LOW = 70;
-export const VIDEO_FRAME_TOKENS_MEDIUM = 70;
-export const VIDEO_FRAME_TOKENS_HIGH = 280;
-export const VIDEO_FRAME_TOKENS_ULTRA_HIGH = 280;
+export const VIDEO_FRAME_TOKENS_LOW = 64;
+export const VIDEO_FRAME_TOKENS_MEDIUM = 160;
+export const VIDEO_FRAME_TOKENS_HIGH = 256;
+export const VIDEO_FRAME_TOKENS_ULTRA_HIGH = 256;
 export const VIDEO_FPS_DEFAULT = 1;
 
-export const PDF_PAGE_TOKENS_LOW = 266;
-export const PDF_PAGE_TOKENS_MEDIUM = 520;
-export const PDF_PAGE_TOKENS_HIGH = 520;
-export const PDF_PAGE_TOKENS_ULTRA_HIGH = 520;
+export const PDF_PAGE_TOKENS_LOW = 260;
+export const PDF_PAGE_TOKENS_MEDIUM = 532;
+export const PDF_PAGE_TOKENS_HIGH = 1080;
+export const PDF_PAGE_TOKENS_ULTRA_HIGH = 1080;
 
 export function imageTokensForResolution(
   resolution: MediaResolution | undefined,
@@ -158,50 +161,85 @@ export function pdfPageTokensForResolution(
   }
 }
 
-function audioTokensForDuration(durationSec: number | undefined): number {
+function audioTokensForDuration(
+  durationSec: number | undefined,
+  ratePerSecond: number = STANDALONE_AUDIO_TOKENS_PER_SECOND,
+): number {
   const seconds = durationSec ?? 0;
   if (!Number.isFinite(seconds) || seconds <= 0) return 0;
-  return Math.ceil(seconds * AUDIO_TOKENS_PER_SECOND);
+  return Math.ceil(seconds * ratePerSecond);
+}
+
+function parseOffsetSeconds(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const match = /^(\d+(?:\.\d+)?)s$/.exec(value.trim());
+  if (match === null) return undefined;
+  const seconds = Number.parseFloat(match[1] ?? "");
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
+}
+
+function videoEffectiveDuration(part: Extract<ContentPart, { type: "video" }>): number {
+  const start = parseOffsetSeconds(part.start_offset);
+  const end = parseOffsetSeconds(part.end_offset);
+  if (start !== undefined && end !== undefined) return Math.max(0, end - start);
+  if (end !== undefined) return Math.max(0, end);
+  if (start !== undefined && part.durationSec !== undefined) {
+    return Math.max(0, part.durationSec - start);
+  }
+  return part.durationSec ?? 0;
+}
+
+function pdfEffectiveLayers(
+  part: Extract<ContentPart, { type: "pdf" }>,
+): readonly string[] | undefined {
+  return part.page_options?.content_layers ?? part.content_layers ?? part.layers;
+}
+
+function pdfPageRange(part: Extract<ContentPart, { type: "pdf" }>): number {
+  const start =
+    part.page_options?.start_page ?? part.pages?.start ?? 1;
+  const end =
+    part.page_options?.end_page ?? part.pages?.end ?? part.pageCount ?? start;
+  return Math.max(1, end - start + 1);
 }
 
 export function estimatePartTokens(part: ContentPart): number {
   switch (part.type) {
     case "text":
       return estimateTokens(part.text);
-    case "image":
-      return imageTokensForResolution(part.resolution);
+    case "image": {
+      const base = imageTokensForResolution(part.resolution);
+      // URL-картинка: размер/пиксели неизвестны, берём консервативный запас.
+      return part.url !== undefined
+        ? Math.ceil(base * URL_IMAGE_CONSERVATIVE_FACTOR)
+        : base;
+    }
     case "audio":
       return audioTokensForDuration(part.durationSec);
     case "video": {
-      const durationSec = part.durationSec ?? 0;
-      const layers = part.layers;
-      const includeFrames =
-        layers === undefined || layers.includes("frames");
+      const durationSec = videoEffectiveDuration(part);
+      const layers = part.content_layers ?? part.layers;
+      const includeFrames = layers === undefined || layers.includes("frames");
       const includeAudio = layers === undefined || layers.includes("audio");
       let total = 0;
       if (includeFrames) {
         const fps = part.fps ?? VIDEO_FPS_DEFAULT;
-        const frames = Math.ceil(
-          Math.max(0, Number.isFinite(durationSec) ? durationSec : 0) * fps,
-        );
+        const frames = Math.ceil(Math.max(0, durationSec) * fps);
         total += frames * videoFrameTokensForResolution(part.resolution);
       }
       if (includeAudio) {
-        total += audioTokensForDuration(durationSec);
+        total += audioTokensForDuration(durationSec, AUDIO_TOKENS_PER_SECOND);
       }
       return total;
     }
     case "pdf": {
-      const pageTokens = pdfPageTokensForResolution(part.resolution);
-      let pages: number;
-      if (part.pages !== undefined) {
-        const start = part.pages.start ?? 1;
-        const end = part.pages.end ?? part.pageCount ?? start;
-        pages = end - start + 1;
-      } else {
-        pages = part.pageCount ?? 1;
+      const layers = pdfEffectiveLayers(part);
+      if (layers !== undefined && !layers.includes("page_image")) {
+        // page_text не даёт image-токенов; извлечённый текст в ContentPart не хранится.
+        return 0;
       }
-      return Math.max(1, pages) * pageTokens;
+      const pageTokens = pdfPageTokensForResolution(part.resolution);
+      return pdfPageRange(part) * pageTokens;
     }
   }
 }

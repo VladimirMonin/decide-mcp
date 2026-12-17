@@ -531,11 +531,9 @@ test("доменные правила по фактическому виду: fp
       { path: "img.png", layers: ["frames"] },
       { path: "img.png", pages: { start: 1 } },
       { path: "clip.mp4", pages: { start: 1, end: 2 } },
-      { path: "clip.mp4", resolution: "ultra_high" },
       { path: "clip.mp4", layers: ["page_text"] },
       { path: "sound.wav", resolution: "low" },
       { path: "sound.wav", layers: ["audio"] },
-      { path: "doc.pdf", resolution: "ultra_high" },
       { path: "doc.pdf", fps: 2 },
       { path: "doc.pdf", layers: ["frames"] },
       { path: "doc.pdf", pages: { start: 3, end: 2 } },
@@ -573,6 +571,17 @@ test("доменные правила по фактическому виду: fp
       { allowedRoot: root },
     );
     assert.equal(goodPdf[0]?.parts[0]?.type, "pdf");
+    // ultra_high видео/PDF пропущены схемой и отклоняются preflight-матрицей.
+    const goodVideoUltra = await readSource(
+      mediaSource({ path: "clip.mp4", kind: "video", resolution: "ultra_high" }),
+      { allowedRoot: root },
+    );
+    assert.equal(goodVideoUltra[0]?.parts[0]?.type, "video");
+    const goodPdfUltra = await readSource(
+      mediaSource({ path: "doc.pdf", kind: "pdf", resolution: "ultra_high" }),
+      { allowedRoot: root },
+    );
+    assert.equal(goodPdfUltra[0]?.parts[0]?.type, "pdf");
   } finally {
     cleanup(root);
   }
@@ -663,6 +672,351 @@ test("from_run корректно перечитывает media-источни�
     assert.ok(Array.isArray(parts));
   } finally {
     store.close();
+    cleanup(root);
+  }
+});
+
+
+test("mixed parts: порядок частей как во входе, per-part параметры, URL и raw audio/l16", async () => {
+  const root = makeRoot();
+  try {
+    write(root, "frame.png", PNG_BYTES);
+    write(root, "clip.mp4", MP4_BYTES);
+    write(root, "doc.pdf", PDF_BYTES);
+    write(root, "notes.txt", "текст из файла");
+    write(root, "raw.l16", Buffer.alloc(3200, 1));
+    let lookups = 0;
+    const lookupHost = async () => {
+      lookups += 1;
+      return ["93.184.216.34"];
+    };
+    const items = await readSource(
+      mediaSource({
+        parts: [
+          { type: "image", url: "https://example.com/frame.png", resolution: "low" },
+          { type: "text", path: "notes.txt" },
+          { type: "image", path: "frame.png", resolution: "ultra_high" },
+          {
+            type: "video",
+            path: "clip.mp4",
+            resolution: "low",
+            fps: 2,
+            content_layers: ["frames", "audio"],
+            start_offset: "0s",
+            end_offset: "5s",
+          },
+          {
+            type: "pdf",
+            path: "doc.pdf",
+            resolution: "medium",
+            page_options: {
+              content_layers: ["page_image"],
+              start_page: 1,
+              end_page: 2,
+            },
+          },
+          { type: "audio", path: "raw.l16", sample_rate: 8000, channels: 2 },
+        ],
+      }),
+      { allowedRoot: root, lookupHost },
+    );
+    assert.equal(items.length, 1);
+    const item = items[0];
+    assert.ok(item);
+    assert.equal(item.id, "media");
+    assert.equal(lookups, 1);
+    // Порядок чередования text/media сохраняется ровно как во входе.
+    assert.deepEqual(
+      item.parts.map((part) => part.type),
+      ["image", "text", "image", "video", "pdf", "audio"],
+    );
+    assert.equal(item.meta["kind"], "mixed");
+    assert.equal(item.meta["mixedParts"], true);
+    assert.deepEqual(item.meta["part_types"], [
+      "image",
+      "text",
+      "image",
+      "video",
+      "pdf",
+      "audio",
+    ]);
+    const remote = item.parts[0];
+    assert.equal(remote?.type, "image");
+    if (remote?.type !== "image") return;
+    assert.equal(remote.url, "https://example.com/frame.png");
+    assert.equal(remote.path, undefined);
+    assert.equal(remote.bytes, undefined);
+    assert.equal(remote.resolution, "low");
+    const video = item.parts[3];
+    assert.equal(video?.type, "video");
+    if (video?.type !== "video") return;
+    assert.deepEqual(video.layers, ["frames", "audio"]);
+    assert.deepEqual(video.content_layers, ["frames", "audio"]);
+    assert.equal(video.start_offset, "0s");
+    assert.equal(video.end_offset, "5s");
+    const pdf = item.parts[4];
+    assert.equal(pdf?.type, "pdf");
+    if (pdf?.type !== "pdf") return;
+    assert.deepEqual(pdf.page_options, {
+      content_layers: ["page_image"],
+      start_page: 1,
+      end_page: 2,
+    });
+    assert.deepEqual(pdf.pages, { start: 1, end: 2 });
+    const audio = item.parts[5];
+    assert.equal(audio?.type, "audio");
+    if (audio?.type !== "audio") return;
+    assert.equal(audio.mimeType, "audio/l16");
+    assert.equal(audio.sampleRate, 8000);
+    assert.equal(audio.channels, 2);
+    const serialized = JSON.stringify(item);
+    assert.equal(serialized.includes(PNG_BYTES.toString("base64")), false);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("legacy path/paths и новые поля content_layers/page_options/offsets совместимы", async () => {
+  const root = makeRoot();
+  try {
+    write(root, "clip.mp4", MP4_BYTES);
+    write(root, "doc.pdf", PDF_BYTES);
+    const video = await readSource(
+      mediaSource({
+        path: "clip.mp4",
+        kind: "video",
+        resolution: "high",
+        fps: 1,
+        content_layers: ["frames"],
+        start_offset: "5s",
+        end_offset: "10s",
+      }),
+      { allowedRoot: root },
+    );
+    const vpart = video[0]?.parts[0];
+    assert.equal(vpart?.type, "video");
+    if (vpart?.type !== "video") return;
+    assert.deepEqual(vpart.layers, ["frames"]);
+    assert.deepEqual(vpart.content_layers, ["frames"]);
+    assert.equal(vpart.start_offset, "5s");
+    assert.equal(vpart.end_offset, "10s");
+
+    const pdf = await readSource(
+      mediaSource({
+        path: "doc.pdf",
+        kind: "pdf",
+        resolution: "low",
+        content_layers: ["page_text"],
+        page_options: { start_page: 1, end_page: 1 },
+      }),
+      { allowedRoot: root },
+    );
+    const ppart = pdf[0]?.parts[0];
+    assert.equal(ppart?.type, "pdf");
+    if (ppart?.type !== "pdf") return;
+    assert.deepEqual(ppart.content_layers, ["page_text"]);
+    assert.deepEqual(ppart.layers, ["page_text"]);
+    assert.deepEqual(ppart.page_options, {
+      content_layers: ["page_text"],
+      start_page: 1,
+      end_page: 1,
+    });
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("media URL: SSRF отклоняет http/file/localhost/private IP и приватный DNS до чтения", async () => {
+  const root = makeRoot();
+  try {
+    const lookupPublic = async () => ["93.184.216.34"];
+    const lookupPrivate = async () => ["10.0.0.5"];
+    const badUrls = [
+      "http://example.com/a.png",
+      "file:///etc/passwd",
+      "https://localhost/a.png",
+      "https://127.0.0.1/a.png",
+      "https://10.0.0.5/a.png",
+      "https://172.16.0.1/a.png",
+      "https://192.168.1.1/a.png",
+      "https://169.254.169.254/a.png",
+      "https://100.64.0.1/a.png",
+      "https://[::1]/a.png",
+      "https://[fc00::1]/a.png",
+      "https://[fe80::1]/a.png",
+    ];
+    for (const url of badUrls) {
+      await assert.rejects(
+        readSource(mediaSource({ url, kind: "image" }), {
+          allowedRoot: root,
+          lookupHost: lookupPublic,
+        }),
+        isSourceError("invalid_url"),
+        url,
+      );
+    }
+    await assert.rejects(
+      readSource(mediaSource({ url: "https://private.example/a.png", kind: "image" }), {
+        allowedRoot: root,
+        lookupHost: lookupPrivate,
+      }),
+      isSourceError("invalid_url"),
+    );
+    const ok = await readSource(
+      mediaSource({ url: "https://example.com/a.png", kind: "image", resolution: "low" }),
+      { allowedRoot: root, lookupHost: lookupPublic },
+    );
+    const part = ok[0]?.parts[0];
+    assert.equal(part?.type, "image");
+    if (part?.type !== "image") return;
+    assert.equal(part?.url, "https://example.com/a.png");
+    assert.equal(part?.path, undefined);
+
+    // Top-level url без kind: kind выводится из расширения, DNS-lookup ровно один раз.
+    let topLookups = 0;
+    const top = await readSource(
+      mediaSource({ url: "https://example.com/top.png", resolution: "low" }),
+      {
+        allowedRoot: root,
+        lookupHost: async () => {
+          topLookups += 1;
+          return ["93.184.216.34"];
+        },
+      },
+    );
+    assert.equal(topLookups, 1);
+    assert.equal(top[0]?.parts[0]?.type, "image");
+    if (top[0]?.parts[0]?.type === "image") {
+      assert.equal(top[0].parts[0].url, "https://example.com/top.png");
+    }
+
+    // .webm/.mpeg в legacy URL без kind трактуются как video, .mpeg при kind=audio — audio/mpeg.
+    const lookup = async () => ["93.184.216.34"];
+    const webm = await readSource(
+      mediaSource({ url: "https://example.com/clip.webm" }),
+      { allowedRoot: root, lookupHost: lookup },
+    );
+    const webmPart = webm[0]?.parts[0];
+    assert.equal(webmPart?.type, "video");
+    if (webmPart?.type === "video") assert.equal(webmPart.mimeType, "video/webm");
+    const mpeg = await readSource(
+      mediaSource({ url: "https://example.com/clip.mpeg" }),
+      { allowedRoot: root, lookupHost: lookup },
+    );
+    const mpegPart = mpeg[0]?.parts[0];
+    assert.equal(mpegPart?.type, "video");
+    if (mpegPart?.type === "video") assert.equal(mpegPart.mimeType, "video/mpeg");
+    const mpegAudio = await readSource(
+      mediaSource({
+        url: "https://example.com/clip.mpeg",
+        kind: "audio",
+      }),
+      { allowedRoot: root, lookupHost: lookup },
+    );
+    const mpegAudioPart = mpegAudio[0]?.parts[0];
+    assert.equal(mpegAudioPart?.type, "audio");
+    if (mpegAudioPart?.type === "audio") {
+      assert.equal(mpegAudioPart.mimeType, "audio/mpeg");
+    }
+    await assert.rejects(
+      readSource(
+        mediaSource({
+          url: "https://example.com/doc.pdf",
+          kind: "image",
+        }),
+        { allowedRoot: root, lookupHost: lookup },
+      ),
+      isSourceError("invalid_mime_type"),
+    );
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("media URL: .webm/.mp4/.mpeg — dual-контейнеры audio/video и несовпадение kind", async () => {
+  const root = makeRoot();
+  const lookup = async () => ["93.184.216.34"];
+  try {
+    const accepted: Array<{
+      url: string;
+      kind?: "audio" | "video";
+      type: "audio" | "video";
+      mime: string;
+    }> = [
+      { url: "https://example.com/clip.webm", type: "video", mime: "video/webm" },
+      { url: "https://example.com/clip.webm", kind: "audio", type: "audio", mime: "audio/webm" },
+      { url: "https://example.com/clip.webm", kind: "video", type: "video", mime: "video/webm" },
+      { url: "https://example.com/clip.mp4", type: "video", mime: "video/mp4" },
+      { url: "https://example.com/clip.mp4", kind: "audio", type: "audio", mime: "audio/mp4" },
+      { url: "https://example.com/clip.mp4", kind: "video", type: "video", mime: "video/mp4" },
+      { url: "https://example.com/clip.mpeg", type: "video", mime: "video/mpeg" },
+      { url: "https://example.com/clip.mpeg", kind: "audio", type: "audio", mime: "audio/mpeg" },
+      { url: "https://example.com/clip.mpeg", kind: "video", type: "video", mime: "video/mpeg" },
+    ];
+    for (const entry of accepted) {
+      const items = await readSource(
+        mediaSource(
+          entry.kind === undefined
+            ? { url: entry.url }
+            : { url: entry.url, kind: entry.kind },
+        ),
+        { allowedRoot: root, lookupHost: lookup },
+      );
+      const part = items[0]?.parts[0];
+      assert.equal(part?.type, entry.type, `${entry.url} kind=${entry.kind ?? "auto"}`);
+      assert.equal(part?.mimeType, entry.mime, `${entry.url} kind=${entry.kind ?? "auto"}`);
+    }
+
+    const mismatches: Array<{ url: string; kind: "image" | "audio" | "video" | "pdf" }> = [
+      { url: "https://example.com/doc.pdf", kind: "image" },
+      { url: "https://example.com/clip.webm", kind: "image" },
+      { url: "https://example.com/clip.webm", kind: "pdf" },
+      { url: "https://example.com/clip.mp4", kind: "pdf" },
+    ];
+    for (const entry of mismatches) {
+      await assert.rejects(
+        readSource(mediaSource(entry), { allowedRoot: root, lookupHost: lookup }),
+        isSourceError("invalid_mime_type"),
+        `${entry.url} kind=${entry.kind}`,
+      );
+    }
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("legacy source.urls без kind: validateRemoteUrl/lookupHost ровно один раз на URL", async () => {
+  const root = makeRoot();
+  try {
+    let lookups = 0;
+    const urls = [
+      "https://example.com/frame.png",
+      "https://example.com/clip.webm",
+      "https://example.com/clip.mp4",
+    ];
+    const items = await readSource(mediaSource({ urls }), {
+      allowedRoot: root,
+      lookupHost: async () => {
+        lookups += 1;
+        return ["93.184.216.34"];
+      },
+    });
+    assert.equal(lookups, urls.length);
+    assert.deepEqual(
+      items.map((item) => item.seqIndex),
+      [0, 1, 2],
+    );
+    assert.deepEqual(
+      items.map((item) => item.parts[0]?.type),
+      ["image", "video", "video"],
+    );
+    assert.deepEqual(
+      items.map((item) =>
+        item.parts[0]?.type === "text" ? null : item.parts[0]?.mimeType,
+      ),
+      ["image/png", "video/webm", "video/mp4"],
+    );
+  } finally {
     cleanup(root);
   }
 });

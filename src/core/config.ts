@@ -8,20 +8,27 @@ import {
   type ModelAlias,
   type ProviderName,
 } from "./types.js";
+import { providerSupportsModel, resolveModelAlias } from "./registry.js";
 
 const DEFAULT_POLZA_BASE_URL = "https://polza.ai/api/v1";
 const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 
+export const DEFAULT_PROVIDER: ProviderName = "google";
+export const DEFAULT_MODEL: ModelAlias = "gemini2";
+
 const rawConfigSchema = z.object({
-  DECIDE_PROVIDER: z.enum(PROVIDER_NAMES).default("polza"),
+  DECIDE_PROVIDER: z.enum(PROVIDER_NAMES).default(DEFAULT_PROVIDER),
   POLZA_API_KEY: z.string().trim().min(1).optional(),
   OPENROUTER_API_KEY: z.string().trim().min(1).optional(),
   GEMINI_API_KEY: z.string().trim().min(1).optional(),
   POLZA_BASE_URL: z.string().url().default(DEFAULT_POLZA_BASE_URL),
   OPENROUTER_BASE_URL: z.string().url().default(DEFAULT_OPENROUTER_BASE_URL),
   GEMINI_BASE_URL: z.string().url().default(DEFAULT_GEMINI_BASE_URL),
-  DECIDE_DEFAULT_MODEL: z.enum(MODEL_ALIASES).default("jev"),
+  /** Канонический ENV выбора модели; алиас или provider model ID. */
+  DECIDE_MODEL: z.string().trim().min(1).optional(),
+  /** Обратная совместимость со старым именем переменной. */
+  DECIDE_DEFAULT_MODEL: z.enum(MODEL_ALIASES).optional(),
   DECIDE_DB_PATH: z.string().trim().min(1).default(".decide-mcp/runs.sqlite"),
   DECIDE_ALLOWED_ROOT: z.string().trim().min(1).default("."),
   DECIDE_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(4),
@@ -30,6 +37,27 @@ const rawConfigSchema = z.object({
 
 export class ConfigError extends Error {
   override readonly name = "ConfigError";
+}
+
+const ENV_FALLBACK_KEYS = [
+  "DECIDE_PROVIDER",
+  "DECIDE_MODEL",
+  "DECIDE_DEFAULT_MODEL",
+] as const;
+
+/**
+ * Пустые/пробельные значения ENV выбора провайдера/модели означают «не задано»:
+ * иначе Zod-валидация падает вместо отката к встроенным дефолтам.
+ */
+function normalizeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const normalized: NodeJS.ProcessEnv = { ...env };
+  for (const key of ENV_FALLBACK_KEYS) {
+    const value = normalized[key];
+    if (typeof value === "string" && value.trim().length === 0) {
+      delete normalized[key];
+    }
+  }
+  return normalized;
 }
 
 export const PROVIDER_ENV_KEYS: Record<
@@ -95,7 +123,8 @@ interface ParsedEnvData {
   POLZA_BASE_URL: string;
   OPENROUTER_BASE_URL: string;
   GEMINI_BASE_URL: string;
-  DECIDE_DEFAULT_MODEL: ModelAlias;
+  DECIDE_MODEL?: string;
+  DECIDE_DEFAULT_MODEL?: ModelAlias;
   DECIDE_DB_PATH: string;
   DECIDE_ALLOWED_ROOT: string;
   DECIDE_MAX_CONCURRENCY: number;
@@ -137,12 +166,19 @@ function buildProviderConfig(
 }
 
 export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
-  const parsed = rawConfigSchema.safeParse(env);
+  const parsed = rawConfigSchema.safeParse(normalizeEnv(env));
   if (!parsed.success) {
     throw new ConfigError(`Некорректная конфигурация: ${formatIssues(parsed.error)}`);
   }
 
   const data = parsed.data;
+  const modelInput = data.DECIDE_MODEL ?? data.DECIDE_DEFAULT_MODEL ?? DEFAULT_MODEL;
+  const defaultModel = resolveModelAlias(modelInput);
+  if (defaultModel === null) {
+    throw new ConfigError(
+      `Неизвестная модель DECIDE_MODEL=${modelInput}; допустимы ${MODEL_ALIASES.join(", ")} или ID модели.`,
+    );
+  }
   const providerName = data.DECIDE_PROVIDER;
   const providers: Partial<Record<ProviderName, ProviderConfig>> = {};
   for (const name of PROVIDER_NAMES) {
@@ -156,11 +192,16 @@ export function parseConfig(env: NodeJS.ProcessEnv): AppConfig {
       `Для DECIDE_PROVIDER=${providerName} не задан ${PROVIDER_ENV_KEYS[providerName]}. Добавьте ключ в .env.`,
     );
   }
+  if (!providerSupportsModel(defaultModel, providerName)) {
+    throw new ConfigError(
+      `Модель ${defaultModel} не поддерживается провайдером ${providerName}. Укажите совместимую модель в DECIDE_MODEL или смените DECIDE_PROVIDER.`,
+    );
+  }
 
   return {
     provider: active,
     providers,
-    defaultModel: data.DECIDE_DEFAULT_MODEL,
+    defaultModel,
     dbPath: data.DECIDE_DB_PATH,
     allowedRoot: data.DECIDE_ALLOWED_ROOT,
     maxConcurrency: data.DECIDE_MAX_CONCURRENCY,

@@ -11,7 +11,22 @@ const polzaEnv = {
   POLZA_API_KEY: "pza_test_key",
 };
 
-test("подставляет безопасные значения по умолчанию", () => {
+test("встроенный дефолт: google / gemini-decision-2 (alias gemini2)", () => {
+  const config = parseConfig({ GEMINI_API_KEY: "gem_test_key" });
+
+  assert.equal(config.provider.name, "google");
+  assert.equal(config.defaultModel, "gemini2");
+  assert.equal(
+    config.provider.decisionsUrl,
+    "https://generativelanguage.googleapis.com/v1beta/decisions",
+  );
+  assert.equal(config.dbPath, ".decide-mcp/runs.sqlite");
+  assert.equal(config.allowedRoot, ".");
+  assert.equal(config.maxConcurrency, 4);
+  assert.equal(config.timeoutMs, 30_000);
+});
+
+test("ENV DECIDE_PROVIDER/DECIDE_MODEL переопределяют встроенный дефолт", () => {
   const config = parseConfig(polzaEnv);
 
   assert.equal(config.provider.name, "polza");
@@ -20,11 +35,33 @@ test("подставляет безопасные значения по умол
     config.provider.catalogUrl,
     "https://polza.ai/api/v1/models/catalog",
   );
-  assert.equal(config.defaultModel, "jev");
-  assert.equal(config.dbPath, ".decide-mcp/runs.sqlite");
-  assert.equal(config.allowedRoot, ".");
-  assert.equal(config.maxConcurrency, 4);
-  assert.equal(config.timeoutMs, 30_000);
+  // Без DECIDE_MODEL действует встроенный дефолт gemini2.
+  assert.equal(config.defaultModel, "gemini2");
+});
+
+test("DECIDE_MODEL принимает алиас и provider model ID; приоритет выше legacy", () => {
+  const aliasConfig = parseConfig({
+    GEMINI_API_KEY: "gem_test_key",
+    DECIDE_MODEL: "gemini-decision-2",
+  });
+  assert.equal(aliasConfig.defaultModel, "gemini2");
+
+  const precedence = parseConfig({
+    DECIDE_PROVIDER: "google",
+    GEMINI_API_KEY: "gem_test_key",
+    DECIDE_MODEL: "gemini2",
+    DECIDE_DEFAULT_MODEL: "jev",
+  });
+  assert.equal(precedence.defaultModel, "gemini2");
+
+  assert.throws(
+    () =>
+      parseConfig({
+        GEMINI_API_KEY: "gem_test_key",
+        DECIDE_MODEL: "unknown-model",
+      }),
+    ConfigError,
+  );
 });
 
 test("требует ключ активного провайдера", () => {
@@ -32,6 +69,11 @@ test("требует ключ активного провайдера", () => {
     () => parseConfig({ DECIDE_PROVIDER: "polza" }),
     (error: unknown) =>
       error instanceof ConfigError && error.message.includes("POLZA_API_KEY"),
+  );
+  assert.throws(
+    () => parseConfig({}),
+    (error: unknown) =>
+      error instanceof ConfigError && error.message.includes("GEMINI_API_KEY"),
   );
 });
 
@@ -151,4 +193,41 @@ test("parseConfig собирает провайдеров с ключами в p
   assert.equal(config.providers?.polza?.name, "polza");
   assert.equal(config.providers?.openrouter?.name, "openrouter");
   assert.equal(config.providers?.google?.name, "google");
+});
+
+
+test("пустые/пробельные DECIDE_PROVIDER/DECIDE_MODEL/DECIDE_DEFAULT_MODEL откатываются к дефолтам", () => {
+  for (const empty of ["", "   ", "\t\n"]) {
+    const config = parseConfig({
+      DECIDE_PROVIDER: empty,
+      DECIDE_MODEL: empty,
+      DECIDE_DEFAULT_MODEL: empty,
+      GEMINI_API_KEY: "gem_test_key",
+    });
+    assert.equal(config.provider.name, "google");
+    assert.equal(config.defaultModel, "gemini2");
+  }
+
+  // Пустой канонический DECIDE_MODEL не мешает legacy DECIDE_DEFAULT_MODEL.
+  const legacy = parseConfig({
+    DECIDE_PROVIDER: "polza",
+    DECIDE_MODEL: "   ",
+    DECIDE_DEFAULT_MODEL: "ms",
+    POLZA_API_KEY: "pza_test",
+  });
+  assert.equal(legacy.provider.name, "polza");
+  assert.equal(legacy.defaultModel, "ms");
+});
+
+test("отклоняет несовместимую пару default provider/model", () => {
+  assert.throws(
+    () =>
+      parseConfig({
+        DECIDE_PROVIDER: "google",
+        GEMINI_API_KEY: "gem_test_key",
+        DECIDE_MODEL: "jev",
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError && /не поддерживается/.test(error.message),
+  );
 });

@@ -14,6 +14,7 @@ import {
   planBatches,
   runPlan,
   type BatchLimits,
+  type BatchPlan,
   type BatcherItem,
 } from "./batcher.js";
 import { getModel } from "./registry.js";
@@ -549,6 +550,116 @@ test("whole-батч с несколькими изображениями: од�
   assert.equal(state[1], first);
   assert.equal(state[2], second);
   assert.match(joinTextParts(state), /--- frames\/a\.png \(seq 0\) ---/);
+});
+
+test("orderedParts: stateParts сохраняет чередование text/media и передаётся провайдеру", async () => {
+  const firstImage = imagePart("first.png", "low");
+  const secondImage = imagePart("second.png", "ultra_high");
+  const orderedParts: ContentPart[] = [
+    { type: "text", text: "Первый текст" },
+    firstImage,
+    { type: "text", text: "Второй текст" },
+    secondImage,
+  ];
+  const plan = planBatches({
+    modelAlias: "gemini2",
+    limits: limits(),
+    rubric: { questions: ONE_BOOL },
+    items: [
+      {
+        id: "media",
+        content: "Первый текст\n[media]\nВторой текст\n[media]",
+        media: [firstImage, secondImage],
+        orderedParts,
+      },
+    ],
+  });
+
+  assert.equal(plan.batches.length, 1);
+  const batch = plan.batches[0];
+  assert.ok(batch);
+  assert.deepEqual(batch.stateParts, orderedParts);
+  assert.deepEqual(batch.media, [firstImage, secondImage]);
+  assert.match(batch.state, /Первый текст/);
+  assert.match(batch.state, /Второй текст/);
+
+  const provider = new StubProvider(async (request) => okResponse(request));
+  const result = await runPlan(plan, provider);
+  assert.equal(result.answers.length, 1);
+  assert.deepEqual(provider.calls[0]?.state, orderedParts);
+});
+
+test("splitting/rebuild: safety-деление не теряет stateParts из orderedParts", async () => {
+  const orderedA: ContentPart[] = [
+    { type: "text", text: "A0" },
+    imagePart("a.png"),
+    { type: "text", text: "A1" },
+  ];
+  const orderedB: ContentPart[] = [
+    { type: "text", text: "B0" },
+    imagePart("b.png"),
+    { type: "text", text: "B1" },
+  ];
+  const rubric = { questions: ONE_BOOL };
+  const plan: BatchPlan = {
+    modelAlias: "gemini2",
+    rubric,
+    batches: [
+      {
+        index: 0,
+        modelAlias: "gemini2",
+        items: [
+          {
+            id: "a",
+            apiId: "a",
+            content: "a",
+            media: [orderedA[1] as ContentPart],
+            orderedParts: orderedA,
+          },
+          {
+            id: "b",
+            apiId: "b",
+            content: "b",
+            media: [orderedB[1] as ContentPart],
+            orderedParts: orderedB,
+          },
+        ],
+        questionIds: ["is_code"],
+        state: "fallback",
+        questions: {
+          a__is_code: ONE_BOOL["is_code"] as QuestionDef,
+          b__is_code: ONE_BOOL["is_code"] as QuestionDef,
+        },
+        refs: {
+          a__is_code: { itemId: "a", questionId: "is_code" },
+          b__is_code: { itemId: "b", questionId: "is_code" },
+        },
+        estimatedTokens: 10,
+      },
+    ],
+    skipped: [],
+    questionsPerItem: 1,
+    estimatedTokens: 10,
+  };
+
+  let calls = 0;
+  const provider = new StubProvider(async (request) => {
+    calls += 1;
+    if (calls === 1) {
+      throw new ProviderError("safety_blocked", "safety", {
+        status: 400,
+        retryable: false,
+      });
+    }
+    return okResponse(request);
+  });
+  const result = await runPlan(plan, provider);
+
+  assert.equal(provider.calls.length, 3);
+  assert.equal(result.answers.length, 2);
+  assert.equal(result.blocked.length, 0);
+  assert.deepEqual(provider.calls[1]?.state, orderedA);
+  assert.deepEqual(provider.calls[2]?.state, orderedB);
 });
 
 test("медиа-батчи исполняются с общим потолком параллельности", async () => {

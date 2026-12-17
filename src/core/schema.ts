@@ -442,16 +442,91 @@ export const pdfPagesSchema = z
 
 export type MediaPages = z.infer<typeof pdfPagesSchema>;
 
+export const MEDIA_OFFSET_PATTERN = /^\d+(?:\.\d+)?s$/;
+
+function offsetToSeconds(value: string): number {
+  return Number.parseFloat(value.slice(0, -1));
+}
+
+export interface MediaPageOptions {
+  content_layers?: PdfLayer[];
+  start_page?: number;
+  end_page?: number;
+}
+
+export const mediaPageOptionsSchema = z
+  .strictObject({
+    content_layers: z.array(z.enum(PDF_LAYERS)).min(1).optional(),
+    start_page: z.number().int().min(1).optional(),
+    end_page: z.number().int().min(1).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (
+      value.start_page !== undefined &&
+      value.end_page !== undefined &&
+      value.start_page > value.end_page
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["start_page"],
+        message: "page_options.start_page не может быть больше end_page",
+      });
+    }
+  });
+
 export interface MediaOptionCheckInput {
   resolution?: MediaResolution;
   fps?: number;
   layers?: VideoLayer[] | PdfLayer[];
+  content_layers?: VideoLayer[] | PdfLayer[];
   pages?: { start?: number; end?: number };
+  page_options?: MediaPageOptions;
+  start_offset?: string;
+  end_offset?: string;
+  sample_rate?: number;
+  channels?: number;
 }
 
 export interface MediaOptionIssue {
   field: string;
   message: string;
+}
+
+function validateLayerField(
+  kind: MediaKind,
+  field: "layers" | "content_layers",
+  layers: Array<string> | undefined,
+  issues: MediaOptionIssue[],
+): void {
+  if (layers === undefined) return;
+  if (kind === "video") {
+    const valid =
+      layers.length > 0 &&
+      layers.every((layer) => layer === "frames" || layer === "audio");
+    if (!valid) {
+      issues.push({
+        field,
+        message: `Для video ${field}: только frames и/или audio`,
+      });
+    }
+  } else if (kind === "pdf") {
+    const valid =
+      layers.length > 0 &&
+      layers.every(
+        (layer) => layer === "page_text" || layer === "page_image",
+      );
+    if (!valid) {
+      issues.push({
+        field,
+        message: `Для pdf ${field}: только page_text и/или page_image`,
+      });
+    }
+  } else {
+    issues.push({
+      field,
+      message: `${field} допустим только для video или pdf`,
+    });
+  }
 }
 
 /** Правила домена для настроек медиа по фактическому виду файла. */
@@ -466,11 +541,6 @@ export function mediaOptionIssues(
       issues.push({
         field: "resolution",
         message: "resolution не применяется к audio",
-      });
-    } else if (options.resolution === "ultra_high" && kind !== "image") {
-      issues.push({
-        field: "resolution",
-        message: "resolution=ultra_high допустим только для image",
       });
     }
   }
@@ -487,36 +557,13 @@ export function mediaOptionIssues(
     }
   }
 
-  if (options.layers !== undefined) {
-    if (kind === "video") {
-      const valid =
-        options.layers.length > 0 &&
-        options.layers.every((layer) => layer === "frames" || layer === "audio");
-      if (!valid) {
-        issues.push({
-          field: "layers",
-          message: "Для video layers: только frames и/или audio",
-        });
-      }
-    } else if (kind === "pdf") {
-      const valid =
-        options.layers.length > 0 &&
-        options.layers.every(
-          (layer) => layer === "page_text" || layer === "page_image",
-        );
-      if (!valid) {
-        issues.push({
-          field: "layers",
-          message: "Для pdf layers: только page_text и/или page_image",
-        });
-      }
-    } else {
-      issues.push({
-        field: "layers",
-        message: "layers допустим только для video или pdf",
-      });
-    }
-  }
+  validateLayerField(kind, "layers", options.layers as string[] | undefined, issues);
+  validateLayerField(
+    kind,
+    "content_layers",
+    options.content_layers as string[] | undefined,
+    issues,
+  );
 
   if (options.pages !== undefined) {
     if (kind !== "pdf") {
@@ -545,33 +592,254 @@ export function mediaOptionIssues(
     }
   }
 
+  if (options.page_options !== undefined) {
+    if (kind !== "pdf") {
+      issues.push({
+        field: "page_options",
+        message: "page_options допустим только для pdf",
+      });
+    } else {
+      validateLayerField(
+        "pdf",
+        "content_layers",
+        options.page_options.content_layers,
+        issues,
+      );
+      if (
+        options.page_options.start_page !== undefined &&
+        options.page_options.end_page !== undefined &&
+        options.page_options.start_page > options.page_options.end_page
+      ) {
+        issues.push({
+          field: "page_options",
+          message: "page_options.start_page не может быть больше end_page",
+        });
+      }
+    }
+  }
+
+  const offsetFields: Array<["start_offset" | "end_offset", string | undefined]> = [
+    ["start_offset", options.start_offset],
+    ["end_offset", options.end_offset],
+  ];
+  for (const [field, value] of offsetFields) {
+    if (value === undefined) continue;
+    if (kind !== "video") {
+      issues.push({
+        field,
+        message: `${field} допустим только для video`,
+      });
+    } else if (!MEDIA_OFFSET_PATTERN.test(value)) {
+      issues.push({
+        field,
+        message: `${field} должен быть строкой секунд вида "0s" или "10.5s"`,
+      });
+    }
+  }
+  if (
+    kind === "video" &&
+    options.start_offset !== undefined &&
+    options.end_offset !== undefined &&
+    MEDIA_OFFSET_PATTERN.test(options.start_offset) &&
+    MEDIA_OFFSET_PATTERN.test(options.end_offset) &&
+    offsetToSeconds(options.end_offset) <= offsetToSeconds(options.start_offset)
+  ) {
+    issues.push({
+      field: "end_offset",
+      message: "end_offset должен быть больше start_offset",
+    });
+  }
+
+  if (options.sample_rate !== undefined) {
+    if (kind !== "audio") {
+      issues.push({
+        field: "sample_rate",
+        message: "sample_rate допустим только для audio",
+      });
+    } else if (!Number.isInteger(options.sample_rate) || options.sample_rate <= 0) {
+      issues.push({
+        field: "sample_rate",
+        message: "sample_rate должен быть целым положительным числом",
+      });
+    }
+  }
+  if (options.channels !== undefined) {
+    if (kind !== "audio") {
+      issues.push({
+        field: "channels",
+        message: "channels допустим только для audio",
+      });
+    } else if (!Number.isInteger(options.channels) || options.channels <= 0) {
+      issues.push({
+        field: "channels",
+        message: "channels должен быть целым положительным числом",
+      });
+    }
+  }
+
   return issues;
 }
+
+const videoLayersListSchema = z.array(z.enum(VIDEO_LAYERS)).min(1);
+const pdfLayersListSchema = z.array(z.enum(PDF_LAYERS)).min(1);
+const layersUnionSchema = z.union([videoLayersListSchema, pdfLayersListSchema]);
+
+function refineMediaLocation(
+  value: { path?: string; url?: string },
+  ctx: z.RefinementCtx,
+): void {
+  const hasPath = value.path !== undefined;
+  const hasUrl = value.url !== undefined;
+  if (hasPath === hasUrl) {
+    ctx.addIssue({
+      code: "custom",
+      path: [],
+      message: "укажите ровно одно из полей path или url",
+    });
+  }
+}
+
+export const mediaTextPartSchema = z
+  .strictObject({
+    type: z.literal("text"),
+    text: z.string().min(1).optional(),
+    path: z.string().trim().min(1).optional(),
+  })
+  .superRefine((value, ctx) => {
+    const hasText = value.text !== undefined;
+    const hasPath = value.path !== undefined;
+    if (hasText === hasPath) {
+      ctx.addIssue({
+        code: "custom",
+        path: [],
+        message: "text-часть требует ровно одно из полей text или path",
+      });
+    }
+  });
+
+export const mediaImagePartSchema = z
+  .strictObject({
+    type: z.literal("image"),
+    path: z.string().trim().min(1).optional(),
+    url: z.string().trim().min(1).optional(),
+    resolution: z.enum(MEDIA_RESOLUTIONS).optional(),
+  })
+  .superRefine((value, ctx) => {
+    refineMediaLocation(value, ctx);
+  });
+
+export const mediaAudioPartSchema = z
+  .strictObject({
+    type: z.literal("audio"),
+    path: z.string().trim().min(1).optional(),
+    url: z.string().trim().min(1).optional(),
+    sample_rate: z.number().int().positive().optional(),
+    channels: z.number().int().positive().optional(),
+  })
+  .superRefine((value, ctx) => {
+    refineMediaLocation(value, ctx);
+    for (const issue of mediaOptionIssues("audio", value)) {
+      ctx.addIssue({ code: "custom", path: [issue.field], message: issue.message });
+    }
+  });
+
+export const mediaVideoPartSchema = z
+  .strictObject({
+    type: z.literal("video"),
+    path: z.string().trim().min(1).optional(),
+    url: z.string().trim().min(1).optional(),
+    resolution: z.enum(MEDIA_RESOLUTIONS).optional(),
+    fps: z.number().finite().gt(0).lte(24).optional(),
+    content_layers: videoLayersListSchema.optional(),
+    layers: videoLayersListSchema.optional(),
+    start_offset: z.string().trim().regex(MEDIA_OFFSET_PATTERN).optional(),
+    end_offset: z.string().trim().regex(MEDIA_OFFSET_PATTERN).optional(),
+  })
+  .superRefine((value, ctx) => {
+    refineMediaLocation(value, ctx);
+    for (const issue of mediaOptionIssues("video", value)) {
+      ctx.addIssue({ code: "custom", path: [issue.field], message: issue.message });
+    }
+  });
+
+export const mediaPdfPartSchema = z
+  .strictObject({
+    type: z.literal("pdf"),
+    path: z.string().trim().min(1).optional(),
+    url: z.string().trim().min(1).optional(),
+    resolution: z.enum(MEDIA_RESOLUTIONS).optional(),
+    content_layers: pdfLayersListSchema.optional(),
+    layers: pdfLayersListSchema.optional(),
+    page_options: mediaPageOptionsSchema.optional(),
+    pages: pdfPagesSchema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    refineMediaLocation(value, ctx);
+    for (const issue of mediaOptionIssues("pdf", value)) {
+      ctx.addIssue({ code: "custom", path: [issue.field], message: issue.message });
+    }
+  });
+
+function normalizeMediaPartInput(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return value;
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    (record["type"] === "media" || record["type"] === undefined) &&
+    typeof record["kind"] === "string"
+  ) {
+    const { type: _type, kind, ...rest } = record;
+    return { ...rest, type: kind };
+  }
+  return value;
+}
+
+export const mediaPartInputSchema = z.preprocess(
+  normalizeMediaPartInput,
+  z.discriminatedUnion("type", [
+    mediaTextPartSchema,
+    mediaImagePartSchema,
+    mediaAudioPartSchema,
+    mediaVideoPartSchema,
+    mediaPdfPartSchema,
+  ]),
+);
+
+export type MediaInputPart = z.infer<typeof mediaPartInputSchema>;
 
 export const mediaSourceSchema = z
   .strictObject({
     type: z.literal("media"),
     path: z.string().trim().min(1).optional(),
     paths: z.array(z.string().trim().min(1)).min(1).optional(),
+    url: z.string().trim().min(1).optional(),
+    urls: z.array(z.string().trim().min(1)).min(1).optional(),
+    parts: z.array(mediaPartInputSchema).min(1).optional(),
     kind: z.enum(MEDIA_KINDS).optional(),
     resolution: z.enum(MEDIA_RESOLUTIONS).optional(),
     fps: z.number().finite().gt(0).lte(24).optional(),
-    layers: z
-      .union([
-        z.array(z.enum(VIDEO_LAYERS)).min(1),
-        z.array(z.enum(PDF_LAYERS)).min(1),
-      ])
-      .optional(),
+    layers: layersUnionSchema.optional(),
+    content_layers: layersUnionSchema.optional(),
     pages: pdfPagesSchema.optional(),
+    page_options: mediaPageOptionsSchema.optional(),
+    start_offset: z.string().trim().regex(MEDIA_OFFSET_PATTERN).optional(),
+    end_offset: z.string().trim().regex(MEDIA_OFFSET_PATTERN).optional(),
+    sample_rate: z.number().int().positive().optional(),
+    channels: z.number().int().positive().optional(),
   })
   .superRefine((value, ctx) => {
     const hasPath = value.path !== undefined;
     const hasPaths = value.paths !== undefined;
-    if (hasPath === hasPaths) {
+    const hasUrl = value.url !== undefined;
+    const hasUrls = value.urls !== undefined;
+    const hasParts = value.parts !== undefined;
+    const modes = [hasPath, hasPaths, hasUrl, hasUrls, hasParts].filter(Boolean).length;
+    if (modes !== 1) {
       ctx.addIssue({
         code: "custom",
         path: [],
-        message: "media: укажите ровно одно из полей path или paths",
+        message: "media: укажите ровно одно из полей path, paths, url, urls или parts",
       });
     }
     if (value.paths !== undefined && value.paths.length === 0) {
@@ -581,7 +849,37 @@ export const mediaSourceSchema = z
         message: "media: paths не может быть пустым",
       });
     }
-    if (value.kind !== undefined) {
+    if (value.urls !== undefined && value.urls.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["urls"],
+        message: "media: urls не может быть пустым",
+      });
+    }
+    if (hasParts) {
+      const sharedFields = [
+        "kind",
+        "resolution",
+        "fps",
+        "layers",
+        "content_layers",
+        "pages",
+        "page_options",
+        "start_offset",
+        "end_offset",
+        "sample_rate",
+        "channels",
+      ].filter((field) => (value as Record<string, unknown>)[field] !== undefined);
+      if (sharedFields.length > 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["parts"],
+          message:
+            "media: при parts настройки задаются на каждой части, а не на верхнем уровне",
+        });
+      }
+    }
+    if (value.kind !== undefined && !hasParts) {
       for (const issue of mediaOptionIssues(value.kind, value)) {
         ctx.addIssue({
           code: "custom",

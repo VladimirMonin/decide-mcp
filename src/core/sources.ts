@@ -27,6 +27,7 @@ import {
   type TextSource,
 } from "./schema.js";
 import { MediaError, readMediaSource, type ContentPart } from "./media.js";
+import type { HostLookup } from "./url.js";
 import type { RunRecord, RunStore } from "./store.js";
 import { INSPECT_MAX_CONTEXT, selectItemIds } from "./query.js";
 import {
@@ -42,6 +43,7 @@ export type SourceErrorCode =
   | "source_read_failed"
   | "invalid_source"
   | "invalid_mime_type"
+  | "invalid_url"
   | "media_too_large"
   | "unsupported_source"
   | "run_not_found"
@@ -88,6 +90,8 @@ export interface ReadSourceOptions {
   depth?: number;
   /** Предохранитель размера медиафайла (байт); по умолчанию 100/50 MiB. */
   maxMediaBytes?: number;
+  /** Подмена DNS-lookup для SSRF-проверки URL (тесты без сети). */
+  lookupHost?: HostLookup;
   /** Сбор предупреждений и числа пропущенных элементов источника. */
   report?: SourceReadReport;
 }
@@ -1227,7 +1231,12 @@ export async function loadRunContent(
   run: RunRecord,
   itemIds: string[],
   projection: Projection | undefined,
-  options: { allowedRoot: string; store?: RunStore; depth?: number },
+  options: {
+    allowedRoot: string;
+    store?: RunStore;
+    depth?: number;
+    lookupHost?: HostLookup;
+  },
 ): Promise<LoadedRunContent> {
   let rawSource: unknown;
   try {
@@ -1248,6 +1257,7 @@ export async function loadRunContent(
     store: options.store,
     projection,
     depth: options.depth,
+    lookupHost: options.lookupHost,
   });
 
   const storedHashes = new Map<string, string>();
@@ -1350,7 +1360,12 @@ async function readFromRunSource(
     parent,
     [...allEpisodeIds],
     source.projection ?? options.projection,
-    { allowedRoot: options.allowedRoot, store, depth: depth + 1 },
+    {
+      allowedRoot: options.allowedRoot,
+      store,
+      depth: depth + 1,
+      lookupHost: options.lookupHost,
+    },
   );
   const contentById = loaded.content;
   const changedIds = new Set(loaded.changed);
@@ -1406,7 +1421,7 @@ export async function readSource(
       return readFromRunSource(source, options);
     case "media":
       try {
-        return readMediaSource(source, options);
+        return await readMediaSource(source, options);
       } catch (error) {
         if (error instanceof MediaError) {
           throw new SourceError(error.code as SourceErrorCode, error.message);

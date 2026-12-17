@@ -11,12 +11,15 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import {
   batchLimitsFor,
+  mergeProviderMetaInto,
   planBatches,
   runPlan,
   type BatchPlan,
   type BatcherItem,
 } from "./batcher.js";
 import {
+  DEFAULT_MODEL,
+  DEFAULT_PROVIDER,
   configuredProviderNames,
   projectRoot,
   providerConfigFor,
@@ -24,13 +27,19 @@ import {
   type AppConfig,
 } from "./config.js";
 import { isMediaPart, type ContentPart } from "./media.js";
+import { validateRequestCapabilities } from "./preflight.js";
 import {
+  CAPABILITY_MATRIX,
   MODEL_REGISTRY,
+  getCapabilities,
   getModel,
   listModels as listRegistryModels,
   providerSupportsModel,
+  resolveModelAlias,
+  type ModelCapabilities,
   type ResolvedModel,
 } from "./registry.js";
+import type { HostLookup } from "./url.js";
 import {
   sourceSchema,
   validateRubric,
@@ -76,21 +85,68 @@ export type EngineErrorCode =
   | "provider_required"
   | "provider_not_configured"
   | "provider_mismatch"
+  | "unsupported_capability"
   | "unsupported_media_for_provider";
+
+export interface EngineErrorDetails {
+  feature?: string;
+  provider?: ProviderName;
+  model?: string;
+  model_alias?: ModelAlias;
+  supported_providers?: ProviderName[];
+  value?: unknown;
+  [key: string]: unknown;
+}
 
 export class EngineError extends Error {
   override readonly name = "EngineError";
+  readonly details: EngineErrorDetails;
 
   constructor(
     readonly code: EngineErrorCode,
     message: string,
+    details: EngineErrorDetails = {},
   ) {
     super(message);
+    this.details = details;
+  }
+
+  get feature(): string | undefined {
+    return this.details.feature;
+  }
+
+  get provider(): ProviderName | undefined {
+    return this.details.provider;
+  }
+
+  get model(): string | undefined {
+    return this.details.model;
+  }
+
+  get modelAlias(): ModelAlias | undefined {
+    return this.details.model_alias;
+  }
+
+  get model_alias(): ModelAlias | undefined {
+    return this.details.model_alias;
+  }
+
+  get supportedProviders(): ProviderName[] | undefined {
+    return this.details.supported_providers;
+  }
+
+  get supported_providers(): ProviderName[] | undefined {
+    return this.details.supported_providers;
+  }
+
+  get value(): unknown {
+    return this.details.value;
   }
 }
 
 export interface RunDecisionInput {
-  model?: ModelAlias;
+  /** Алиас модели или провайдерский model ID. */
+  model?: ModelAlias | string;
   provider?: ProviderName;
   source: unknown;
   scope?: "whole" | "per_item";
@@ -129,6 +185,8 @@ export interface RunStats {
   cost_rub: number | null;
   cost_usd: number | null;
   duration_ms: number;
+  /** Метаданные провайдера; у dry_run — null, у живого прогона — объект. */
+  provider_meta: Record<string, unknown> | null;
 }
 
 export interface RunPlanSummary {
@@ -188,12 +246,29 @@ export interface ModelPassportView {
   max_score_levels: number;
   supports_media: boolean;
   recommended_for: string;
+  capabilities: ModelCapabilities;
+}
+
+export interface ProviderStatusView {
+  provider: ProviderName;
+  configured: boolean;
+  env_key: string;
+  is_default: boolean;
 }
 
 export interface ModelsOutput {
   active_provider: ProviderName;
+  default_provider: ProviderName;
   default_model: ModelAlias;
+  default_model_id: string | null;
+  builtin_default: {
+    provider: ProviderName;
+    model: ModelAlias;
+    model_id: string | null;
+  };
   configured_providers: ProviderName[];
+  providers: ProviderStatusView[];
+  capability_matrix: typeof CAPABILITY_MATRIX;
   models: ModelPassportView[];
   presets: string[];
 }
@@ -207,6 +282,8 @@ export interface DecisionEngineOptions {
   store?: RunStore;
   now?: () => Date;
   runIdSuffix?: () => string;
+  /** Подмена DNS-lookup для SSRF-проверки URL (тесты без сети). */
+  lookupHost?: HostLookup;
 }
 
 const RETURN_TOP_DEFAULT = 15;
@@ -334,6 +411,44 @@ function mediaOf(item: SourceItem): ContentPart[] {
   return item.parts.filter(isMediaPart);
 }
 
+/** Canonical `media.parts` с чередованием text и media (не legacy-поля). */
+function isMixedPartsItem(item: SourceItem): boolean {
+  if (item.meta["mixedParts"] !== true) return false;
+  let hasText = false;
+  let hasMedia = false;
+  for (const part of item.parts) {
+    if (part.type === "text") hasText = true;
+    else hasMedia = true;
+  }
+  return hasText && hasMedia;
+}
+
+function batcherItemForSourceItem(item: SourceItem): BatcherItem {
+  const media = mediaOf(item);
+  return {
+    id: item.id,
+    content: item.content,
+    ...(media.length > 0 ? { media } : {}),
+    ...(isMixedPartsItem(item) ? { orderedParts: item.parts } : {}),
+  };
+}
+
+function wholeBatcherItem(items: SourceItem[]): BatcherItem {
+  if (items.length === 1) {
+    const only = items[0];
+    if (only !== undefined && isMixedPartsItem(only)) {
+      const media = mediaOf(only);
+      return {
+        id: "whole",
+        content: only.content,
+        ...(media.length > 0 ? { media } : {}),
+        orderedParts: only.parts,
+      };
+    }
+  }
+  return mergeWholeItems(items);
+}
+
 function mergeWholeItems(items: SourceItem[]): BatcherItem {
   const content = items
     .map((item) => `--- ${item.id} (seq ${item.seqIndex}) ---\n${item.content}`)
@@ -375,6 +490,7 @@ export class DecisionEngine {
     | undefined;
   private readonly now: () => Date;
   private readonly runIdSuffix: () => string;
+  private readonly lookupHost: HostLookup | undefined;
   private store: RunStore | null;
   private readonly ownsStore: boolean;
 
@@ -385,6 +501,7 @@ export class DecisionEngine {
     this.now = options.now ?? (() => new Date());
     this.runIdSuffix =
       options.runIdSuffix ?? (() => Math.random().toString(16).slice(2, 6).padEnd(4, "0"));
+    this.lookupHost = options.lookupHost;
     this.store = options.store ?? null;
     this.ownsStore = options.store === undefined;
   }
@@ -422,12 +539,17 @@ export class DecisionEngine {
   private resolveProviderAndModel(input: RunDecisionInput): {
     providerName: ProviderName;
     model: ResolvedModel;
+    modelAlias: ModelAlias;
   } {
     const defaultProvider = this.config.provider.name;
     const configured = configuredProviderNames(this.config);
-    const modelAlias = input.model ?? this.config.defaultModel;
-    if (MODEL_REGISTRY[modelAlias] === undefined) {
-      throw new EngineError("invalid_request", `Неизвестная модель: ${String(modelAlias)}`);
+    const modelInput = input.model ?? this.config.defaultModel;
+    const modelAlias = resolveModelAlias(String(modelInput));
+    if (modelAlias === null || MODEL_REGISTRY[modelAlias] === undefined) {
+      throw new EngineError(
+        "invalid_request",
+        `Неизвестная модель: ${String(modelInput)}`,
+      );
     }
 
     if (input.provider !== undefined) {
@@ -455,6 +577,7 @@ export class DecisionEngine {
       return {
         providerName: requested,
         model: getModel(modelAlias, requested),
+        modelAlias,
       };
     }
 
@@ -478,26 +601,18 @@ export class DecisionEngine {
     return {
       providerName: defaultProvider,
       model: getModel(modelAlias, defaultProvider),
+      modelAlias,
     };
   }
 
   async runDecision(input: RunDecisionInput): Promise<RunDecisionOutput> {
-    const modelAlias = input.model ?? this.config.defaultModel;
-    const { providerName, model } = this.resolveProviderAndModel(input);
+    const { providerName, model, modelAlias } = this.resolveProviderAndModel(input);
     const scope = input.scope ?? "per_item";
     if (scope !== "per_item" && scope !== "whole") {
       throw new EngineError("invalid_request", `Неизвестный scope: ${String(scope)}`);
     }
 
     const source = parseSource(input.source);
-    // Неподдерживаемое медиа отсекается до чтения файлов, сети и dry_run:
-    // понятная ошибка контракта без вызова API (contracts.md §4).
-    if (source.type === "media" && !model.supportsMedia) {
-      throw new EngineError(
-        "unsupported_media_for_provider",
-        `Модель ${modelAlias} (${model.modelId}) у провайдера ${providerName} не поддерживает медиа-источник (supportsMedia=false)`,
-      );
-    }
     const validation = validateRubric(loadRubric(input.rubric), { model: modelAlias });
     if (!validation.ok || validation.rubric === null) {
       throw new EngineError(
@@ -517,22 +632,44 @@ export class DecisionEngine {
       // from_run читает родительский прогон; для остальных типов хранилище не нужно.
       store: source.type === "from_run" ? this.getStore() : undefined,
       report: sourceReport,
+      lookupHost: this.lookupHost,
     });
     const sourceSkipped = sourceReport.itemsSkipped;
+
+    // Preflight до dry_run-плана и любого HTTP-вызова: capability-матрица
+    // `(provider, model)` — единственный источник правды.
+    const preflightGroups =
+      scope === "whole"
+        ? [sourceItems.flatMap((item) => item.parts)]
+        : sourceItems.map((item) => item.parts);
+    const capabilityViolation = validateRequestCapabilities({
+      alias: modelAlias,
+      provider: providerName,
+      groups: preflightGroups,
+    });
+    if (capabilityViolation !== null) {
+      throw new EngineError(
+        "unsupported_capability",
+        capabilityViolation.message,
+        {
+          feature: capabilityViolation.feature,
+          provider: capabilityViolation.provider,
+          model: capabilityViolation.model,
+          model_alias: capabilityViolation.modelAlias,
+          supported_providers: capabilityViolation.supportedProviders,
+          ...(capabilityViolation.value === undefined
+            ? {}
+            : { value: capabilityViolation.value }),
+        },
+      );
+    }
 
     const batcherItems: BatcherItem[] =
       sourceItems.length === 0
         ? []
         : scope === "whole"
-          ? [mergeWholeItems(sourceItems)]
-          : sourceItems.map((item) => {
-              const media = mediaOf(item);
-              return {
-                id: item.id,
-                content: item.content,
-                ...(media.length > 0 ? { media } : {}),
-              };
-            });
+          ? [wholeBatcherItem(sourceItems)]
+          : sourceItems.map(batcherItemForSourceItem);
 
     const plan = planBatches({
       modelAlias,
@@ -578,6 +715,7 @@ export class DecisionEngine {
           cost_rub: null,
           cost_usd: null,
           duration_ms: 0,
+          provider_meta: null,
         },
         warnings,
         summary: {},
@@ -671,6 +809,7 @@ export class DecisionEngine {
     };
     const usage: ProviderUsage = { inputTokens: 0, outputTokens: 0 };
     const responseModels = new Set<string>();
+    const providerMeta: Record<string, unknown> = {};
     let batchesTotal = 0;
 
     /** Повышает статус элемента по приоритету и пишет его в SQLite. */
@@ -756,6 +895,11 @@ export class DecisionEngine {
             if (result.responseModel !== null) {
               responseModels.add(result.responseModel);
             }
+            mergeProviderMetaInto(
+              providerMeta,
+              result.providerMeta,
+              result.responseModel,
+            );
 
             store.saveAnswers(
               runId,
@@ -812,6 +956,18 @@ export class DecisionEngine {
       : counts.processed === 0 && failureMessages.length > 0
         ? "failed"
         : "partial";
+    const combinedResponseModel =
+      responseModels.size === 0 ? null : [...responseModels].join(", ");
+    const providerMetaOut: Record<string, unknown> = { ...providerMeta };
+    if (typeof providerMetaOut["provider"] !== "string") {
+      providerMetaOut["provider"] = providerName;
+    }
+    if (
+      typeof providerMetaOut["response_model"] !== "string" ||
+      providerMetaOut["response_model"].length === 0
+    ) {
+      providerMetaOut["response_model"] = combinedResponseModel;
+    }
 
     // finishRun вызывается всегда: иначе при сбое батча прогон навсегда
     // остался бы в статусе running.
@@ -827,8 +983,7 @@ export class DecisionEngine {
       costUsd: usage.costUsd,
       durationMs: Date.now() - startedMs,
       // Обычно версия одна; если шлюз ответил разными, сохраняем обе через запятую.
-      responseModel:
-        responseModels.size === 0 ? null : [...responseModels].join(", "),
+      responseModel: combinedResponseModel,
       errorSummary: failureMessages.length === 0 ? null : failureMessages.join("; "),
     });
 
@@ -858,6 +1013,7 @@ export class DecisionEngine {
         cost_rub: usage.costRub ?? null,
         cost_usd: usage.costUsd ?? null,
         duration_ms: Date.now() - startedMs,
+        provider_meta: providerMetaOut,
       },
       warnings,
       summary: toSummary(aggregate),
@@ -924,6 +1080,7 @@ export class DecisionEngine {
                 const loaded = await loadRunContent(run, itemIds, projection, {
                   allowedRoot: this.config.allowedRoot,
                   store,
+                  lookupHost: this.lookupHost,
                 });
                 return {
                   content: loaded.content,
@@ -957,6 +1114,7 @@ export class DecisionEngine {
           max_score_levels: model.maxScoreLevels,
           supports_media: model.supportsMedia,
           recommended_for: model.recommendedFor,
+          capabilities: getCapabilities(model.alias, provider),
         });
       }
     }
@@ -971,10 +1129,34 @@ export class DecisionEngine {
       presets = [];
     }
 
+    const activeProvider = this.config.provider.name;
+    let defaultModelId: string | null = null;
+    if (providerSupportsModel(this.config.defaultModel, activeProvider)) {
+      defaultModelId = getModel(this.config.defaultModel, activeProvider).modelId;
+    }
+    let builtinModelId: string | null = null;
+    if (providerSupportsModel(DEFAULT_MODEL, DEFAULT_PROVIDER)) {
+      builtinModelId = getModel(DEFAULT_MODEL, DEFAULT_PROVIDER).modelId;
+    }
+
     return {
-      active_provider: this.config.provider.name,
+      active_provider: activeProvider,
+      default_provider: activeProvider,
       default_model: this.config.defaultModel,
+      default_model_id: defaultModelId,
+      builtin_default: {
+        provider: DEFAULT_PROVIDER,
+        model: DEFAULT_MODEL,
+        model_id: builtinModelId,
+      },
       configured_providers: configured,
+      providers: (["polza", "openrouter", "google"] as const).map((provider) => ({
+        provider,
+        configured: configured.includes(provider),
+        env_key: providerEnvKey(provider),
+        is_default: provider === activeProvider,
+      })),
+      capability_matrix: CAPABILITY_MATRIX,
       models,
       presets,
     };

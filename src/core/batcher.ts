@@ -53,6 +53,8 @@ export interface BatcherItem {
   content: string;
   /** Медиа-части элемента (не-текст); движок передаёт пути/метаданные без base64. */
   media?: ContentPart[];
+  /** Для canonical media.parts: точный порядок чередования text/media. */
+  orderedParts?: ContentPart[];
 }
 
 export interface BatchLimits {
@@ -89,6 +91,8 @@ export interface PlannedBatch {
   state: string;
   /** Медиа-части батча (плоский список); отсутствуют у текстовых батчей. */
   media?: ContentPart[];
+  /** Точный state для mixed orderedParts (чередование text/media без склейки). */
+  stateParts?: ContentPart[];
   /** API-ключ → определение вопроса с якорем элемента. */
   questions: Record<string, QuestionDef>;
   /** API-ключ → исходные `item_id` и `question_id`. */
@@ -187,6 +191,7 @@ function anchoredQuestion(
 
 interface MeasuredBatch {
   state: string;
+  stateParts?: ContentPart[];
   media: ContentPart[];
   questions: Record<string, QuestionDef>;
   refs: Record<string, BatchQuestionRef>;
@@ -195,7 +200,40 @@ interface MeasuredBatch {
 }
 
 function hasMediaItem(item: BatcherItem): boolean {
-  return item.media !== undefined && item.media.length > 0;
+  return (
+    (item.media !== undefined && item.media.length > 0) ||
+    (item.orderedParts?.some((part) => part.type !== "text") ?? false)
+  );
+}
+
+function orderedPartsOfItems(
+  items: PlannedItem[],
+): ContentPart[] | undefined {
+  if (items.length !== 1) return undefined;
+  const ordered = items[0]?.orderedParts;
+  if (ordered === undefined || ordered.length === 0) return undefined;
+  return ordered;
+}
+
+function buildOrderedStateParts(
+  guide: string | undefined,
+  orderedParts: ContentPart[],
+): ContentPart[] {
+  const parts: ContentPart[] = [];
+  let userParts = orderedParts;
+  if (guide !== undefined && guide.length > 0) {
+    const guideText = `${GUIDE_HEADER}\n${guide}`;
+    if (userParts[0]?.type === "text") {
+      userParts = [
+        { type: "text", text: `${guideText}\n\n${userParts[0].text}` },
+        ...userParts.slice(1),
+      ];
+    } else {
+      parts.push({ type: "text", text: guideText });
+    }
+  }
+  parts.push(...userParts);
+  return parts;
 }
 
 function measureBatch(
@@ -204,8 +242,31 @@ function measureBatch(
   questionIds: string[],
   rubric: Rubric,
 ): MeasuredBatch {
-  const state = buildState(guide, items);
-  const media = items.flatMap((item) => item.media ?? []);
+  const orderedParts = orderedPartsOfItems(items);
+  let state: string;
+  let stateParts: ContentPart[] | undefined;
+  let media: ContentPart[];
+  let stateTokens: number;
+  if (orderedParts !== undefined) {
+    stateParts = buildOrderedStateParts(guide, orderedParts);
+    state = stateParts
+      .filter((part): part is Extract<ContentPart, { type: "text" }> => part.type === "text")
+      .map((part) => part.text)
+      .join("\n\n");
+    media = stateParts.filter((part) => part.type !== "text");
+    const textTokens = stateParts.reduce(
+      (sum, part) =>
+        sum + (part.type === "text" ? estimateTokens(part.text) : 0),
+      0,
+    );
+    stateTokens = textTokens + estimateMediaTokens(media);
+  } else {
+    state = buildState(guide, items);
+    media = items.flatMap((item) => item.media ?? []);
+    // Медиа-токены входят в state-часть бюджета и считаются один раз для обоих
+    // лимитов (общий запрос и «state + один вопрос»).
+    stateTokens = estimateTokens(state) + estimateMediaTokens(media);
+  }
   const questions: Record<string, QuestionDef> = {};
   const refs: Record<string, BatchQuestionRef> = {};
 
@@ -219,9 +280,6 @@ function measureBatch(
     }
   }
 
-  // Медиа-токены входят в state-часть бюджета и считаются один раз для обоих
-  // лимитов (общий запрос и «state + один вопрос»).
-  const stateTokens = estimateTokens(state) + estimateMediaTokens(media);
   const questionsTokens = estimateTokens(JSON.stringify(questions));
   let maxQuestionTokens = 0;
   for (const question of Object.values(questions)) {
@@ -233,6 +291,7 @@ function measureBatch(
 
   return {
     state,
+    ...(stateParts === undefined ? {} : { stateParts }),
     media,
     questions,
     refs,
@@ -272,6 +331,7 @@ function toBatch(
     estimatedTokens: measured.estimatedTokens,
   };
   if (measured.media.length > 0) batch.media = measured.media;
+  if (measured.stateParts !== undefined) batch.stateParts = measured.stateParts;
   return batch;
 }
 
@@ -415,6 +475,8 @@ export interface BatcherRunResult {
    * на несколько вызовов — берём первую непустую версию, она уходит в аудит.
    */
   responseModel: string | null;
+  /** Суммарные/нормализованные метаданные ответов провайдера. */
+  providerMeta?: Record<string, unknown>;
 }
 
 export interface RunPlanOptions {
@@ -481,7 +543,79 @@ function rebuildBatch(
   } else {
     delete rebuilt.media;
   }
+  if (measured.stateParts !== undefined) {
+    rebuilt.stateParts = measured.stateParts;
+  } else {
+    delete rebuilt.stateParts;
+  }
   return rebuilt;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Объединяет providerMeta нескольких ответов: provider/response_model не
+ * теряются, input_tokens_by_modality суммируется по модальностям только если
+ * адаптер реально его вернул (OpenRouter-разбивка не выдумывается).
+ */
+export function mergeProviderMetaInto(
+  target: Record<string, unknown>,
+  incoming: unknown,
+  responseModel: string | null = null,
+): void {
+  if (isRecord(incoming)) {
+    for (const [key, value] of Object.entries(incoming)) {
+      if (key === "input_tokens_by_modality" && Array.isArray(value)) {
+        const byModality = new Map<string, number>();
+        const pushRows = (rows: unknown) => {
+          if (!Array.isArray(rows)) return;
+          for (const row of rows) {
+            if (!isRecord(row)) continue;
+            const modality = row["modality"];
+            const tokens = row["tokens"];
+            if (typeof modality !== "string" || typeof tokens !== "number") {
+              continue;
+            }
+            byModality.set(modality, (byModality.get(modality) ?? 0) + tokens);
+          }
+        };
+        pushRows(Array.isArray(target[key]) ? target[key] : []);
+        pushRows(value);
+        target[key] = [...byModality.entries()].map(([modality, tokens]) => ({
+          modality,
+          tokens,
+        }));
+        continue;
+      }
+      if (key === "response_model" && typeof value === "string") {
+        const existing =
+          typeof target[key] === "string"
+            ? new Set(target[key].split(", ").filter((item) => item.length > 0))
+            : new Set<string>();
+        existing.add(value);
+        target[key] = [...existing].join(", ");
+        continue;
+      }
+      if (key === "cost_usd" && typeof value === "number") {
+        const existing = target[key];
+        target[key] = typeof existing === "number" ? existing + value : value;
+        continue;
+      }
+      if (target[key] === undefined) target[key] = value;
+    }
+  }
+  if (responseModel !== null && responseModel.length > 0) {
+    const existing =
+      typeof target["response_model"] === "string"
+        ? new Set(
+            target["response_model"].split(", ").filter((item) => item.length > 0),
+          )
+        : new Set<string>();
+    existing.add(responseModel);
+    target["response_model"] = [...existing].join(", ");
+  }
 }
 
 interface RunContext {
@@ -497,6 +631,7 @@ interface RunContext {
    * на несколько вызовов — берём первую непустую версию, она уходит в аудит.
    */
   responseModel: string | null;
+  providerMeta: Record<string, unknown>;
 }
 
 async function runBatch(
@@ -509,7 +644,9 @@ async function runBatch(
     const response = await context.limit(() =>
       context.provider.decide({
         modelAlias: batch.modelAlias,
-        state: [{ type: "text", text: batch.state }, ...(batch.media ?? [])],
+        state:
+          batch.stateParts ??
+          [{ type: "text", text: batch.state }, ...(batch.media ?? [])],
         questions: batch.questions,
       }),
     );
@@ -517,6 +654,11 @@ async function runBatch(
     if (context.responseModel === null && response.responseModel !== null) {
       context.responseModel = response.responseModel;
     }
+    mergeProviderMetaInto(
+      context.providerMeta,
+      response.providerMeta ?? response.usage.providerMeta,
+      response.responseModel,
+    );
 
     for (const [apiKey, answer] of Object.entries(response.answers)) {
       const ref = batch.refs[apiKey];
@@ -603,6 +745,7 @@ export async function runPlan(
     batchesTotal: 0,
     usage: { inputTokens: 0, outputTokens: 0 },
     responseModel: null,
+    providerMeta: {},
   };
 
   await Promise.all(
@@ -619,5 +762,8 @@ export async function runPlan(
     batchesTotal: context.batchesTotal,
     usage: context.usage,
     responseModel: context.responseModel,
+    ...(Object.keys(context.providerMeta).length > 0
+      ? { providerMeta: context.providerMeta }
+      : {}),
   };
 }

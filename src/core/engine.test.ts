@@ -78,6 +78,19 @@ const WAV_BYTES = Buffer.concat([
   Buffer.from("WAVEfmt ", "latin1"),
   Buffer.alloc(24, 0),
 ]);
+const PDF_BYTES = Buffer.from(
+  "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" +
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n" +
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n%%EOF\n",
+  "latin1",
+);
+const MP4_BYTES = Buffer.concat([
+  Buffer.from([0x00, 0x00, 0x00, 0x20]),
+  Buffer.from("ftypisom", "latin1"),
+  Buffer.from([0x00, 0x00, 0x02, 0x00]),
+  Buffer.from("isomiso2avc1mp41", "latin1"),
+  Buffer.alloc(16, 0),
+]);
 
 function sha256(buffer: Buffer): string {
   return createHash("sha256").update(buffer).digest("hex");
@@ -164,13 +177,18 @@ class StubProvider implements DecisionProvider {
   }
 }
 
-function makeEngine(config: AppConfig, provider?: DecisionProvider): DecisionEngine {
+function makeEngine(
+  config: AppConfig,
+  provider?: DecisionProvider,
+  lookupHost?: (host: string) => Promise<string[]>,
+): DecisionEngine {
   let counter = 0;
   return new DecisionEngine({
     config,
     provider,
     now: () => new Date("2026-11-22T10:00:00Z"),
     runIdSuffix: () => String((counter += 1)).padStart(4, "0"),
+    ...(lookupHost === undefined ? {} : { lookupHost }),
   });
 }
 
@@ -200,6 +218,7 @@ test("dry_run считает план без сети и без создания
       assert.equal(result.stats.items_total, 2);
       assert.equal(result.stats.items_processed, 0);
       assert.equal(result.stats.batches_total, 1);
+      assert.equal(result.stats.provider_meta, null);
       assert.equal(result.plan?.batches, 1);
       assert.ok((result.plan?.estimated_tokens ?? 0) > 0);
       assert.equal(provider.calls.length, 0);
@@ -899,7 +918,7 @@ test("живой прогон media per_item: meta.parts без base64, content_
         const mediaPart = call.state[1];
         assert.ok(mediaPart !== undefined);
         assert.notEqual(mediaPart.type, "text");
-        if (mediaPart.type !== "text") paths.push(mediaPart.path);
+        if (mediaPart.type !== "text") paths.push(mediaPart.path ?? "");
       }
       paths.sort();
       assert.deepEqual(paths, ["image.png", "sound.wav"]);
@@ -1027,9 +1046,10 @@ test("scope whole media: 2 кадра PNG — 1 элемент, 1 батч и 2 
   }
 });
 
-test("медиа на модели без supportsMedia: отказ до чтения, сети и dry_run", async () => {
+test("preflight: медиа на модели без медиа-возможностей -> unsupported_capability до сети/dry_run", async () => {
   const root = makeRoot();
   try {
+    writeMediaFile(root, "frame.png", PNG_BYTES);
     const config = makeConfig(root);
     const provider = new StubProvider(() => {
       throw new Error("провайдер не должен вызываться");
@@ -1037,35 +1057,435 @@ test("медиа на модели без supportsMedia: отказ до чте�
     const engine = makeEngine(config, provider);
     try {
       for (const model of ["ms", "gemini2"] as const) {
-        await assert.rejects(
-          engine.runDecision({
-            model,
-            // Файла нет: ошибка обязана случиться до чтения источника.
-            source: { type: "media", path: "missing.png" },
-            rubric: RUBRIC,
-          }),
-          (error: unknown) =>
-            error instanceof EngineError &&
-            error.code === "unsupported_media_for_provider" &&
-            error.message.includes(model) &&
-            error.message.includes("polza"),
-        );
-        await assert.rejects(
-          engine.runDecision({
-            model,
-            source: { type: "media", path: "missing.png" },
-            rubric: RUBRIC,
-            dry_run: true,
-          }),
-          (error: unknown) =>
-            error instanceof EngineError &&
-            error.code === "unsupported_media_for_provider",
-        );
+        for (const dry_run of [false, true]) {
+          await assert.rejects(
+            engine.runDecision({
+              model,
+              source: { type: "media", path: "frame.png" },
+              rubric: RUBRIC,
+              dry_run,
+            }),
+            (error: unknown) => {
+              if (!(error instanceof EngineError)) return false;
+              return (
+                error.code === "unsupported_capability" &&
+                error.feature === "modality:image" &&
+                error.provider === "polza" &&
+                error.message.includes(model) &&
+                error.message.includes("polza") &&
+                Array.isArray(error.supportedProviders)
+              );
+            },
+          );
+        }
       }
       assert.equal(provider.calls.length, 0);
       assert.equal(existsSync(config.dbPath), false);
     } finally {
       engine.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("preflight capability-матрица: ultra_high видео/PDF, OpenRouter поля и подсказка провайдера", async () => {
+  const root = makeRoot();
+  try {
+    writeMediaFile(root, "frame.png", PNG_BYTES);
+    writeMediaFile(root, "clip.mp4", MP4_BYTES);
+    writeMediaFile(root, "doc.pdf", PDF_BYTES);
+    const googleConfig = makeGoogleConfig(root);
+    const googleEngine = makeEngine(googleConfig);
+    const openBase = makeGoogleConfig(root);
+    const openConfig: AppConfig = {
+      ...openBase,
+      provider: {
+        ...openBase.provider,
+        name: "openrouter",
+        decisionsUrl: "https://example.test/api/v1/systemone",
+        catalogUrl: "https://example.test/api/v1/models?output_modalities=decisions",
+      },
+    };
+    const openEngine = makeEngine(openConfig);
+    try {
+      // Google ultra_high видео/PDF отклоняется preflight с пустым списком провайдеров.
+      for (const [source, feature] of [
+        [{ type: "media", path: "clip.mp4", resolution: "ultra_high" }, "resolution:video"],
+        [{ type: "media", path: "doc.pdf", resolution: "ultra_high" }, "resolution:pdf"],
+      ] as const) {
+        await assert.rejects(
+          googleEngine.runDecision({ source, rubric: RUBRIC, dry_run: true }),
+          (error: unknown) =>
+            error instanceof EngineError &&
+            error.code === "unsupported_capability" &&
+            error.feature === feature &&
+            error.provider === "google" &&
+            error.model === "gemini-decision-2" &&
+            (error.supportedProviders ?? []).length === 0,
+          feature,
+        );
+      }
+
+      // OpenRouter: неподтверждённые поля отклоняются, подсказка — google.
+      const openCases: Array<[unknown, string, string[]]> = [
+        [
+          { type: "media", path: "frame.png", resolution: "high" },
+          "resolution:image",
+          ["google"],
+        ],
+        [
+          { type: "media", path: "clip.mp4", fps: 2 },
+          "video_fps",
+          ["google"],
+        ],
+        [
+          { type: "media", path: "clip.mp4", start_offset: "0s", end_offset: "5s" },
+          "video_offsets",
+          ["google"],
+        ],
+        [
+          { type: "media", path: "clip.mp4", content_layers: ["frames"] },
+          "video_content_layers",
+          ["google"],
+        ],
+        [
+          { type: "media", path: "doc.pdf", page_options: { content_layers: ["page_text"] } },
+          "pdf_page_options",
+          ["google"],
+        ],
+        [
+          { type: "media", parts: [{ type: "image", path: "frame.png" }] },
+          "modality:image",
+          [],
+        ],
+      ];
+      // Последний кейс не подходит для OpenRouter (image поддерживается) — проверим url отдельно.
+      openCases.pop();
+      for (const [source, feature, supported] of openCases) {
+        await assert.rejects(
+          openEngine.runDecision({ source, rubric: RUBRIC, dry_run: true }),
+          (error: unknown) =>
+            error instanceof EngineError &&
+            error.code === "unsupported_capability" &&
+            error.feature === feature &&
+            error.provider === "openrouter" &&
+            error.model === "google/gemini-decision-2" &&
+            JSON.stringify(error.supportedProviders) === JSON.stringify(supported),
+          feature,
+        );
+      }
+
+      // HTTPS URL на OpenRouter не подтверждён (remote_url=false), Google поддерживает.
+      const urlSource = {
+        type: "media",
+        url: "https://93.184.216.34/frame.png",
+        kind: "image",
+        resolution: "low",
+      };
+      await assert.rejects(
+        openEngine.runDecision({ source: urlSource, rubric: RUBRIC, dry_run: true }),
+        (error: unknown) =>
+          error instanceof EngineError &&
+          error.code === "unsupported_capability" &&
+          error.feature === "remote_url" &&
+          JSON.stringify(error.supportedProviders) === JSON.stringify(["google"]),
+      );
+      const googleUrl = makeEngine(googleConfig, undefined, async () => ["93.184.216.34"]);
+      try {
+        const dry = await googleUrl.runDecision({
+          source: urlSource,
+          rubric: RUBRIC,
+          dry_run: true,
+        });
+        assert.equal(dry.status, "dry_run");
+        // Google: HTTPS URL подтверждён только для image; audio URL отклоняется.
+        await assert.rejects(
+          googleUrl.runDecision({
+            source: {
+              type: "media",
+              url: "https://93.184.216.34/sound.wav",
+              kind: "audio",
+            },
+            rubric: RUBRIC,
+            dry_run: true,
+          }),
+          (error: unknown) =>
+            error instanceof EngineError &&
+            error.code === "unsupported_capability" &&
+            error.feature === "remote_url:audio",
+        );
+      } finally {
+        googleUrl.close();
+      }
+      // OpenRouter: mp3 не подтверждён (Step 0 только audio/wav) -> audio_mime_type.
+      writeMediaFile(
+        root,
+        "sound.mp3",
+        Buffer.from("ID3\u0004\u0000\u0000", "latin1"),
+      );
+      await assert.rejects(
+        openEngine.runDecision({
+          source: { type: "media", path: "sound.mp3" },
+          rubric: RUBRIC,
+          dry_run: true,
+        }),
+        (error: unknown) =>
+          error instanceof EngineError &&
+          error.code === "unsupported_capability" &&
+          error.feature === "audio_mime_type" &&
+          JSON.stringify(error.supportedProviders) === JSON.stringify(["google"]),
+      );
+
+      // Google mixed text + per-part image(low/ultra_high) проходит preflight/dry_run.
+      const mixed = await googleEngine.runDecision({
+        source: {
+          type: "media",
+          parts: [
+            { type: "text", text: "Сравни кадры" },
+            { type: "image", path: "frame.png", resolution: "low" },
+            { type: "image", path: "frame.png", resolution: "ultra_high" },
+          ],
+        },
+        rubric: RUBRIC,
+        dry_run: true,
+      });
+      assert.equal(mixed.status, "dry_run");
+      assert.equal(mixed.provider, "google");
+      assert.equal(mixed.model_alias, "gemini2");
+    } finally {
+      openEngine.close();
+      googleEngine.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("живой mixed text+media: state [text, image(low), image(ultra_high)] и inspect без base64", async () => {
+  const root = makeRoot();
+  try {
+    writeMediaFile(root, "frame.png", PNG_BYTES);
+    const config = makeGoogleConfig(root);
+    const provider = new StubProvider((request) => okayResponse(request), "google");
+    const engine = makeEngine(config, provider);
+    try {
+      const result = await engine.runDecision({
+        scope: "whole",
+        source: {
+          type: "media",
+          parts: [
+            { type: "text", text: "Сравни два разрешения" },
+            { type: "image", path: "frame.png", resolution: "low" },
+            { type: "image", path: "frame.png", resolution: "ultra_high" },
+          ],
+        },
+        rubric: RUBRIC,
+      });
+      assert.equal(result.status, "completed");
+      assert.equal(provider.calls.length, 1);
+      const state = provider.calls[0]?.state ?? [];
+      assert.equal(state.length, 3);
+      assert.equal(state[0]?.type, "text");
+      assert.match(joinTextParts(state), /Сравни два разрешения/);
+      assert.equal(state[1]?.type, "image");
+      assert.equal(state[2]?.type, "image");
+      if (state[1]?.type === "image") assert.equal(state[1].resolution, "low");
+      if (state[2]?.type === "image") assert.equal(state[2].resolution, "ultra_high");
+      assert.equal(
+        JSON.stringify(state).includes(PNG_BYTES.toString("base64")),
+        false,
+      );
+
+      const inspect = await engine.queryRun({
+        action: "inspect",
+        run_id: result.run_id ?? "",
+        item_ids: ["whole"],
+      });
+      assert.equal(inspect.action, "inspect");
+      if (inspect.action !== "inspect") return;
+      const item = inspect.result.items[0];
+      assert.ok(item);
+      assert.equal(item.content, null);
+      assert.ok(Array.isArray(item.parts));
+      assert.equal(item.parts?.length, 2);
+      assert.equal(JSON.stringify(item).includes("base64"), false);
+    } finally {
+      engine.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mixed media.parts: чередование text/image сохраняется в state провайдера (per_item и whole)", async () => {
+  const root = makeRoot();
+  try {
+    writeMediaFile(root, "frame.png", PNG_BYTES);
+    const config = makeGoogleConfig(root);
+    const provider = new StubProvider((request) => okayResponse(request), "google");
+    const engine = makeEngine(config, provider);
+    try {
+      const parts = [
+        { type: "text", text: "Первый текст" },
+        { type: "image", path: "frame.png", resolution: "low" },
+        { type: "text", text: "Второй текст" },
+        { type: "image", path: "frame.png", resolution: "ultra_high" },
+      ];
+      const perItem = await engine.runDecision({
+        scope: "per_item",
+        source: { type: "media", parts },
+        rubric: RUBRIC,
+      });
+      assert.equal(perItem.status, "completed");
+      assert.equal(provider.calls.length, 1);
+      const perState = provider.calls[0]?.state ?? [];
+      assert.deepEqual(
+        perState.map((part) => part.type),
+        ["text", "image", "text", "image"],
+      );
+      assert.equal(perState[0]?.type === "text" ? perState[0].text : null, "Первый текст");
+      assert.equal(perState[2]?.type === "text" ? perState[2].text : null, "Второй текст");
+      if (perState[1]?.type === "image") assert.equal(perState[1].resolution, "low");
+      if (perState[3]?.type === "image") assert.equal(perState[3].resolution, "ultra_high");
+
+      const whole = await engine.runDecision({
+        scope: "whole",
+        source: { type: "media", parts },
+        rubric: RUBRIC,
+      });
+      assert.equal(whole.status, "completed");
+      assert.equal(provider.calls.length, 2);
+      const wholeState = provider.calls[1]?.state ?? [];
+      assert.deepEqual(
+        wholeState.map((part) => part.type),
+        ["text", "image", "text", "image"],
+      );
+      assert.equal(wholeState[0]?.type === "text" ? wholeState[0].text : null, "Первый текст");
+      assert.equal(wholeState[2]?.type === "text" ? wholeState[2].text : null, "Второй текст");
+      assert.equal(
+        JSON.stringify(wholeState).includes(PNG_BYTES.toString("base64")),
+        false,
+      );
+    } finally {
+      engine.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stats.provider_meta: агрегирует модальности по батчам и не выдумывает разбивку", async () => {
+  const root = makeRoot();
+  try {
+    writeMediaFile(root, "image.png", PNG_BYTES);
+    writeMediaFile(root, "sound.wav", WAV_BYTES);
+    const config = makeGoogleConfig(root);
+    let batchIndex = 0;
+    const provider = new StubProvider((request) => {
+      const index = batchIndex;
+      batchIndex += 1;
+      const response = okayResponse(request);
+      const providerMeta = {
+        provider: "google",
+        cost_usd: index === 0 ? 0.001 : 0.002,
+        input_tokens_by_modality:
+          index === 0
+            ? [
+                { modality: "text", tokens: 10 },
+                { modality: "image", tokens: 20 },
+              ]
+            : [
+                { modality: "text", tokens: 15 },
+                { modality: "image", tokens: 25 },
+              ],
+      };
+      return {
+        ...response,
+        responseModel: "gemini-stub-2",
+        usage: {
+          inputTokens: 100 * (index + 1),
+          outputTokens: 2,
+          costUsd: index === 0 ? 0.001 : 0.002,
+          providerMeta,
+        },
+        providerMeta,
+      };
+    }, "google");
+    const engine = makeEngine(config, provider);
+    try {
+      const result = await engine.runDecision({
+        source: { type: "media", paths: ["image.png", "sound.wav"] },
+        rubric: RUBRIC,
+      });
+      assert.equal(result.status, "completed");
+      assert.equal(provider.calls.length, 2);
+      const meta = result.stats.provider_meta;
+      assert.ok(meta !== null);
+      assert.equal(meta["provider"], "google");
+      assert.equal(meta["response_model"], "gemini-stub-2");
+      assert.deepEqual(meta["input_tokens_by_modality"], [
+        { modality: "text", tokens: 25 },
+        { modality: "image", tokens: 45 },
+      ]);
+      assert.ok(
+        typeof meta["cost_usd"] === "number" &&
+          Math.abs(meta["cost_usd"] - 0.003) < 1e-12,
+      );
+    } finally {
+      engine.close();
+    }
+
+    // OpenRouter: адаптер не отдаёт input_tokens_by_modality — ключ не выдумывается.
+    const base = makeConfig(root);
+    const openConfig: AppConfig = {
+      ...base,
+      provider: {
+        ...base.provider,
+        name: "openrouter",
+        decisionsUrl: "https://example.test/api/v1/systemone",
+        catalogUrl: "https://example.test/api/v1/models?output_modalities=decisions",
+      },
+      dbPath: path.join(root, "openrouter.sqlite"),
+    };
+    const openProvider = new StubProvider((request) => {
+      const response = okayResponse(request);
+      const providerMeta = {
+        provider: "openrouter",
+        response_id: "gen-1",
+        response_model: "google/gemini-decision-2-20261215",
+        upstream_provider: "Google AI Studio",
+        cost_usd: 0.0001,
+      };
+      return {
+        ...response,
+        responseModel: "google/gemini-decision-2-20261215",
+        usage: {
+          inputTokens: 50,
+          outputTokens: 1,
+          costUsd: 0.0001,
+          providerMeta,
+        },
+        providerMeta,
+      };
+    }, "openrouter");
+    const openEngine = makeEngine(openConfig, openProvider);
+    try {
+      const result = await openEngine.runDecision({
+        source: {
+          type: "text",
+          items: [{ id: "a", content: "x" }],
+        },
+        rubric: RUBRIC,
+      });
+      assert.equal(result.status, "completed");
+      const meta = result.stats.provider_meta;
+      assert.ok(meta !== null);
+      assert.equal(meta["provider"], "openrouter");
+      assert.equal(meta["response_model"], "google/gemini-decision-2-20261215");
+      assert.equal("input_tokens_by_modality" in meta, false);
+    } finally {
+      openEngine.close();
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
