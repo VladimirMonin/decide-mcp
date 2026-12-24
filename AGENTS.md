@@ -57,6 +57,12 @@
 - **Command Center profile:** profile `decide-core` (`profiles/decide-core.yaml`, stored outside Git).
 - **Gemini Notebook:** **`decide-core`** (also exportable on demand as a read-only Google Drive mirror via `--target gdrive`).
 - **Synced scope:** active docs/instructions and deterministic code map (`05_Code_Map_TS.md`); `.env*`, secrets, runtime logs, raw test artifacts, media, and databases are excluded.
+- **Who runs what:**
+  - NotebookLM (`nlm`) sync works from any agent (`Antigravity`, `Hermes`, `Pi`, `Chatbox`).
+  - Google Drive / Docs operations (`--target gdrive`, Master MOC `publish-drive`) run with the **same command** in both **Antigravity** and **Hermes**, because the Command Center scripts (`<sync-hub>/`) share `_google_transport.py` (auto-switches between Antigravity `gdrive`/`gdocs` CLI shims and Hermes Google Drive/Docs connectors; override: `GOOGLE_SYNC_BACKEND=auto|antigravity|hermes`).
+  - If running in **Hermes**, execute the standard Command Center command directly — no manual rewrite is needed.
+  - Other agents (`Chatbox`, standalone `Pi`) run local `build`/`--dry-run` and `nlm` only — never open Google Drive in Chatbox's built-in browser or read another agent's credentials.
+- **Skills & templates:** `my-notebook-sync`, `gemini-notebook-curator` (`references/media-and-formats.md` §4), and `google-drive-doc-mirrors`.
 - **Sync commands (run from the Command Center):**
   ```bash
   nlm login --check   # if expired, run: nlm auth refresh
