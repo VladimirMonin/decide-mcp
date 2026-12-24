@@ -36,7 +36,7 @@ import {
 import { PROVIDER_NAMES, type ProviderName } from "../core/types.js";
 
 export const SERVER_NAME = "decide-mcp";
-export const SERVER_VERSION = "0.2.0";
+export const SERVER_VERSION = "0.2.1";
 
 const MODEL_CHEATSHEET = [
   "Выбор модели (встроенный дефолт: provider=google, model=gemini2 / gemini-decision-2):",
