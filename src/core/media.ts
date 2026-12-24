@@ -13,10 +13,13 @@ import {
   openSync,
   readFileSync,
   readSync,
-  realpathSync,
   statSync,
 } from "node:fs";
 import path from "node:path";
+import {
+  relativePathInsideRoot,
+  resolvePathInsideRoot,
+} from "./paths.js";
 import {
   mediaOptionIssues,
   type MediaInputPart,
@@ -168,56 +171,16 @@ export interface ReadMediaSourceOptions {
 
 // --- Безопасность путей -----------------------------------------------------
 
-function isInside(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return (
-    relative === "" ||
-    (!relative.startsWith("..") && !path.isAbsolute(relative))
-  );
-}
-
 function resolveMediaPath(inputPath: string, allowedRoot: string): string {
-  const root = path.resolve(allowedRoot);
-  const candidate = path.isAbsolute(inputPath)
-    ? path.resolve(inputPath)
-    : path.resolve(root, inputPath);
-
-  if (!isInside(root, candidate)) {
-    throw new MediaError(
-      "path_outside_root",
-      `Путь "${inputPath}" вне DECIDE_ALLOWED_ROOT: ${candidate} (корень ${root})`,
-    );
+  const result = resolvePathInsideRoot(inputPath, allowedRoot);
+  if (!result.ok) {
+    throw new MediaError(result.code, result.message);
   }
-
-  let realRoot: string;
-  let realCandidate: string;
-  try {
-    realRoot = realpathSync(root);
-  } catch {
-    throw new MediaError(
-      "source_not_found",
-      `DECIDE_ALLOWED_ROOT не найден: ${root}`,
-    );
-  }
-  try {
-    realCandidate = realpathSync(candidate);
-  } catch {
-    throw new MediaError("source_not_found", `Файл не найден: ${inputPath}`);
-  }
-  if (!isInside(realRoot, realCandidate)) {
-    throw new MediaError(
-      "path_outside_root",
-      `Путь "${inputPath}" вне DECIDE_ALLOWED_ROOT: ${realCandidate} (корень ${realRoot})`,
-    );
-  }
-  return realCandidate;
+  return result.realPath;
 }
 
 function relativeMediaRef(allowedRoot: string, absolutePath: string): string {
-  return path
-    .relative(path.resolve(allowedRoot), absolutePath)
-    .split(path.sep)
-    .join("/");
+  return relativePathInsideRoot(allowedRoot, absolutePath);
 }
 
 // --- MIME по magic bytes ----------------------------------------------------
@@ -541,37 +504,55 @@ export function detectMediaMime(
 
 // --- Метаданные -------------------------------------------------------------
 
+/**
+ * Кандидаты бинарника `ffprobe`. На macOS GUI-хосты MCP часто запускают `node`
+ * с минимальным `PATH` (`/usr/bin:/bin`), без каталогов Homebrew.
+ */
+export function ffprobeCandidates(
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  if (platform === "darwin") {
+    return ["ffprobe", "/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"];
+  }
+  return ["ffprobe"];
+}
+
 /** Длительность медиа через ffprobe; null, если ffprobe недоступен или не смог. */
 export function probeDurationSec(absolutePath: string): number | null {
-  try {
-    const result = spawnSync(
-      "ffprobe",
-      [
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        absolutePath,
-      ],
-      {
+  const args = [
+    "-v",
+    "error",
+    "-show_entries",
+    "format=duration",
+    "-of",
+    "default=noprint_wrappers=1:nokey=1",
+    absolutePath,
+  ];
+  for (const binary of ffprobeCandidates()) {
+    try {
+      const result = spawnSync(binary, args, {
         encoding: "utf8",
         timeout: FFPROBE_TIMEOUT_MS,
         windowsHide: true,
-      },
-    );
-    if (result.error !== undefined || result.status !== 0) return null;
-    const firstLine = String(result.stdout ?? "")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find((line) => line.length > 0);
-    if (firstLine === undefined) return null;
-    const value = Number.parseFloat(firstLine);
-    return Number.isFinite(value) && value > 0 ? value : null;
-  } catch {
-    return null;
+      });
+      if (result.error !== undefined) {
+        const code = (result.error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") continue;
+        return null;
+      }
+      if (result.status !== 0) return null;
+      const firstLine = String(result.stdout ?? "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0);
+      if (firstLine === undefined) return null;
+      const value = Number.parseFloat(firstLine);
+      return Number.isFinite(value) && value > 0 ? value : null;
+    } catch {
+      return null;
+    }
   }
+  return null;
 }
 
 /** Число страниц PDF по вхождениям `/Type /Page` (не `/Pages`); минимум 1. */

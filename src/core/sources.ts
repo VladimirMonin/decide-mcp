@@ -27,6 +27,11 @@ import {
   type TextSource,
 } from "./schema.js";
 import { MediaError, readMediaSource, type ContentPart } from "./media.js";
+import {
+  isInsidePath,
+  relativePathInsideRoot,
+  resolvePathInsideRoot,
+} from "./paths.js";
 import type { HostLookup } from "./url.js";
 import type { RunRecord, RunStore } from "./store.js";
 import { INSPECT_MAX_CONTEXT, selectItemIds } from "./query.js";
@@ -119,23 +124,6 @@ const BASE_IGNORE = [
   "**/*.lock",
 ];
 
-function isInside(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return (
-    relative === "" ||
-    (!relative.startsWith("..") && !path.isAbsolute(relative))
-  );
-}
-
-function assertInside(root: string, candidate: string, what: string): void {
-  if (!isInside(root, candidate)) {
-    throw new SourceError(
-      "path_outside_root",
-      `${what} вне DECIDE_ALLOWED_ROOT: ${candidate} (корень ${root})`,
-    );
-  }
-}
-
 /**
  * Нормализует путь и проверяет, что он (вместе с раскрытыми ссылками) лежит
  * строго внутри `allowedRoot`. Относительные пути считаются от корня.
@@ -144,35 +132,16 @@ export function resolveInsideRoot(
   inputPath: string,
   allowedRoot: string,
 ): string {
-  const root = path.resolve(allowedRoot);
-  const candidate = path.isAbsolute(inputPath)
-    ? path.resolve(inputPath)
-    : path.resolve(root, inputPath);
-
-  assertInside(root, candidate, `Путь "${inputPath}"`);
-
-  let realRoot: string;
-  let realCandidate: string;
-  try {
-    realRoot = realpathSync(root);
-  } catch {
-    throw new SourceError("source_not_found", `DECIDE_ALLOWED_ROOT не найден: ${root}`);
+  const result = resolvePathInsideRoot(inputPath, allowedRoot);
+  if (!result.ok) {
+    throw new SourceError(result.code, result.message);
   }
-  try {
-    realCandidate = realpathSync(candidate);
-  } catch {
-    throw new SourceError("source_not_found", `Файл не найден: ${inputPath}`);
-  }
-  assertInside(realRoot, realCandidate, `Путь "${inputPath}"`);
-  return realCandidate;
+  return result.realPath;
 }
 
 /** Путь относительно корня с прямыми слэшами: годится в `item_id` и `source_ref`. */
 export function relativeRef(allowedRoot: string, absolutePath: string): string {
-  return path
-    .relative(path.resolve(allowedRoot), absolutePath)
-    .split(path.sep)
-    .join("/");
+  return relativePathInsideRoot(allowedRoot, absolutePath);
 }
 
 function hashContent(content: string): string {
@@ -316,8 +285,9 @@ function readFilesSource(
   options: ReadSourceOptions,
 ): SourceItem[] {
   const root = path.resolve(options.allowedRoot);
+  let realRoot: string;
   try {
-    realpathSync(root);
+    realRoot = realpathSync(root);
   } catch {
     throw new SourceError("source_not_found", `DECIDE_ALLOWED_ROOT не найден: ${root}`);
   }
@@ -338,7 +308,7 @@ function readFilesSource(
       continue;
     }
 
-    const ref = relativeRef(root, absolute);
+    const ref = relativeRef(realRoot, absolute);
     if (seenRefs.has(ref)) continue;
     seenRefs.add(ref);
 
@@ -396,14 +366,19 @@ async function readGlobSource(
   options: ReadSourceOptions,
 ): Promise<SourceItem[]> {
   const root = path.resolve(options.allowedRoot);
-  const realRoot = realpathSync(root);
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    throw new SourceError("source_not_found", `DECIDE_ALLOWED_ROOT не найден: ${root}`);
+  }
   const pattern = normalizeGlobPattern(source.pattern);
   const maxFiles = source.max_files ?? GLOB_MAX_FILES_DEFAULT;
   const customIgnore = (source.ignore ?? []).map((pattern) =>
     pattern.split(path.sep).join("/"),
   );
   const globBase = {
-    cwd: root,
+    cwd: realRoot,
     onlyFiles: true,
     followSymbolicLinks: false,
     unique: true,
@@ -460,15 +435,15 @@ async function readGlobSource(
     if (items.length >= maxFiles) break;
     let absolute: string;
     try {
-      absolute = realpathSync(path.resolve(root, match));
+      absolute = realpathSync(path.resolve(realRoot, match));
     } catch {
       continue;
     }
     // Ссылка наружу не должна просочиться даже как файл.
-    if (!isInside(realRoot, absolute)) continue;
+    if (!isInsidePath(realRoot, absolute)) continue;
     const content = tryReadTextFile(absolute);
     if (content === null) continue;
-    const ref = relativeRef(root, absolute);
+    const ref = relativeRef(realRoot, absolute);
     items.push({
       id: uniqueId(ref, used),
       content,

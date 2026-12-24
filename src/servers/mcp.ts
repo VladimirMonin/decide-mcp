@@ -8,8 +8,6 @@
  * stdout зарезервирован под JSON-RPC: никаких `console.log`/`console.info`
  * в этом файле и в том, что он импортирует. Диагностика — только `console.error`.
  */
-import { fileURLToPath } from "node:url";
-import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -21,6 +19,7 @@ import {
   type AppConfig,
 } from "../core/config.js";
 import { DecisionEngine, EngineError, type ModelsOutput } from "../core/engine.js";
+import { isDirectEntry } from "../core/paths.js";
 import { QueryError } from "../core/query.js";
 import { SourceError } from "../core/sources.js";
 import { GoogleDecisionsProvider } from "../core/providers/google.js";
@@ -369,8 +368,7 @@ export async function main(): Promise<void> {
   );
 }
 
-const entry = process.argv[1];
-if (entry !== undefined && path.resolve(entry) === fileURLToPath(import.meta.url)) {
+if (isDirectEntry(process.argv[1], import.meta.url)) {
   main().catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmdirSync,
   rmSync,
   symlinkSync,
@@ -920,5 +921,63 @@ test("glob предупреждает о BASE_IGNORE и умеет include_defau
     );
   } finally {
     cleanup(root);
+  }
+});
+
+test("file, files, glob и jsonl сохраняют чистые item_id при symlinked allowedRoot", async (t) => {
+  const base = makeRoot();
+  const realRoot = path.join(base, "real");
+  const linkRoot = path.join(base, "link");
+  write(realRoot, "src/a.ts", "const a = 1;");
+  write(realRoot, "logs/s.jsonl", '{"step_id":"s1","role":"user","content":"hi"}\n');
+
+  try {
+    try {
+      symlinkSync(realRoot, linkRoot, "junction");
+    } catch {
+      t.skip("symlink/junction недоступен в этой среде");
+      return;
+    }
+
+    const canonicalFile = path.join(realpathSync(realRoot), "src", "a.ts");
+
+    const fileItems = await readSource(
+      { type: "file", path: canonicalFile },
+      { allowedRoot: linkRoot },
+    );
+    assert.equal(fileItems[0]?.id, "src/a.ts");
+    assert.equal(fileItems[0]?.sourceRef, "src/a.ts");
+
+    const filesItems = await readSource(
+      { type: "files", paths: [path.join(linkRoot, "src", "a.ts")] },
+      { allowedRoot: realpathSync(realRoot) },
+    );
+    assert.equal(filesItems[0]?.id, "src/a.ts");
+    assert.equal(filesItems[0]?.sourceRef, "src/a.ts");
+
+    const globItems = await readSource(
+      { type: "glob", pattern: "**/*.ts" },
+      { allowedRoot: linkRoot },
+    );
+    assert.deepEqual(
+      globItems.map((item) => item.id),
+      ["src/a.ts"],
+    );
+
+    const jsonlItems = await readSource(
+      { type: "jsonl", path: "logs/s.jsonl" },
+      { allowedRoot: linkRoot },
+    );
+    assert.equal(jsonlItems[0]?.sourceRef, "logs/s.jsonl#L1");
+
+    await assert.rejects(
+      readSource(
+        { type: "glob", pattern: "**/*.ts" },
+        { allowedRoot: path.join(base, "missing-root") },
+      ),
+      isSourceError("source_not_found"),
+    );
+  } finally {
+    cleanup(base);
   }
 });
