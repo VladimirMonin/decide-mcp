@@ -88,3 +88,7 @@ Decision-модели возвращают `0` текстовых токенов
 3. `rubrics/agent_funnel_stage1.json` — Этап 1 воронки: массовый скрининг скелета сессии (`1 score`).
 4. `rubrics/agent_funnel_stage2.json` — Этап 2 воронки: глубокая диагностика с полным `reasoning` (`4 bool + 1 score`).
 5. `rubrics/agent_funnel_stage3.json` — Этап 3 воронки: таксономия первопричин и выбор места правки (`2 choice + 1 bool`).
+6. `rubrics/communication_humanize_qa.json` — контроль живости, тона, канцелярита и «бухгалтерского чеклиста» в исходящих письмах, ревью и ответах (`5 bool + 1 score`).
+7. `rubrics/correspondence_triage_and_tone.json` — первичный триаж входящей переписки: эмоциональный накал, необходимость участия человека, инъекции/пробы на бота и тип обращения (`1 score + 3 bool + 1 choice`).
+
+Подробные паттерны очеловечивания и многоракурсной проверки переписки — в гайде [communication-quality-and-humanizing.md](communication-quality-and-humanizing.md).
