@@ -37,7 +37,7 @@ decide-core/
 ├── package.json / package-lock.json / tsconfig.json
 ├── src/
 │   ├── core/
-│   │   ├── types.ts / config.ts / registry.ts
+│   │   ├── types.ts / config.ts / paths.ts / registry.ts
 │   │   ├── schema.ts / media.ts / sources.ts / prefilter.ts
 │   │   ├── registry.ts                # MODEL_REGISTRY + CAPABILITY_MATRIX (provider, model)
 │   │   ├── preflight.ts / url.ts      # capability-валидатор и SSRF-проверка URL
@@ -81,7 +81,7 @@ decide-core/
     └── agent_funnel_stage3.json       # Этап 3 воронки: кластеризация первопричин
 ```
 
-**Состояние на 2026-12-17:** ядро, capability-матрица/preflight, MCP-сервер с ленивым пулом провайдеров, `SystemOneProvider`, `GoogleDecisionsProvider`, `gemini2`, mixed `media`/`ContentPart[]` (path/url/per-part), SSRF-валидатор, калиброванный медиа-токенизатор, нативный Pi v3 JSONL, `files`, компактный `filter`, TARGET-маркеры, CLI `decide` и TARGET `from_run` реализованы — `npm run build` (exit 0), `npm test` (231/231 pass), живой E2E через `DecisionEngine`: Google mixed text+2 image / видео-окно / PDF `page_options` (`files.list=0`) и OpenRouter text+PDF, суммарно `$0.0005774` (`[PAID]`). Полная проба — в [отчёте Step 0 multimodal full](docs/verification/step0-multimodal-full-2026-12-17.md), ранние факты — в [Step 0 Polza](docs/verification/step0-smoke-2026-11-22.md) и [Step 0 Google](docs/verification/step0-gemini-d2-2026-12-16.md). Открытые live-проверки: OpenRouter URL/YouTube/telephony/`detail` кроме `low`; Polza `gemini2` — `modalities=[]`.
+**Состояние на 2026-12-24 (`v0.2.1`):** ядро, capability-матрица/preflight, MCP-сервер с ленивым пулом провайдеров, `SystemOneProvider`, `GoogleDecisionsProvider`, `gemini2`, mixed `media`/`ContentPart[]` (path/url/per-part), SSRF-валидатор, калиброванный медиа-токенизатор, нативный Pi v3 JSONL, `files`, компактный `filter`, TARGET-маркеры, CLI `decide`, TARGET `from_run` и кроссплатформенная канонизация путей/конфига под macOS/POSIX (`paths.ts`, симлинки `/var -> /private/var`, `/tmp -> /private/tmp`, пустые необязательные ENV в `.env`, поиск `ffprobe` в Homebrew) реализованы — `npm run typecheck` (exit 0), `npm test` на macOS с дефолтным `TMPDIR` (237 pass / 0 fail / 1 optional skip `artifacts/gemini-d2-probe`), живой E2E через `DecisionEngine`: Google mixed text+2 image / видео-окно / PDF `page_options` (`files.list=0`) и OpenRouter text+PDF, суммарно `$0.0005774` (`[PAID]`). Полная проба — в [отчёте Step 0 multimodal full](docs/verification/step0-multimodal-full-2026-12-17.md), ранние факты — в [Step 0 Polza](docs/verification/step0-smoke-2026-11-22.md) и [Step 0 Google](docs/verification/step0-gemini-d2-2026-12-16.md). Открытые live-проверки: OpenRouter URL/YouTube/telephony/`detail` кроме `low`; Polza `gemini2` — `modalities=[]`.
 
 ---
 
@@ -91,8 +91,8 @@ decide-core/
 * **TypeScript 5.x**
 * Минимальный набор зависимостей: `@modelcontextprotocol/sdk`, `zod`, `fast-glob` (для чтения масок файлов).
 
-```powershell
-# Установка зависимостей
+```bash
+# Установка зависимостей (Windows PowerShell / macOS / Linux)
 npm install
 
 # Сборка TypeScript и офлайн-тесты
@@ -130,7 +130,7 @@ DECIDE_MAX_CONCURRENCY=4
 DECIDE_TIMEOUT_MS=30000
 ```
 
-Встроенный дефолт — `provider=google`, `model=gemini2` (`gemini-decision-2`). Иерархия выбора: CLI-флаг/MCP-параметр `provider`/`model` → ENV `DECIDE_PROVIDER`/`DECIDE_MODEL` (legacy `DECIDE_DEFAULT_MODEL`) → `.env`/конфиг → встроенный дефолт; пустые/пробельные значения этих переменных считаются незаданными и ведут к дефолту; `model` принимает alias или provider model ID. Для нативного Google используйте `DECIDE_PROVIDER=google`, `GEMINI_API_KEY` и (опционально) `GEMINI_BASE_URL`; в одном `.env` можно держать ключи нескольких шлюзов: MCP-сервер создаст адаптер для явно выбранного `provider` по его ключу (`POLZA_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`), а без ключа вернёт `provider_not_configured` с именем нужной переменной. Посмотреть активный дефолт, настроенных провайдеров и capability-матрицу можно бесплатно: `node dist/cli/decide.js` (флаги `--provider`, `--model`, `--matrix`, `--json`).
+Встроенный дефолт — `provider=google`, `model=gemini2` (`gemini-decision-2`). Иерархия выбора: CLI-флаг/MCP-параметр `provider`/`model` → ENV `DECIDE_PROVIDER`/`DECIDE_MODEL` (legacy `DECIDE_DEFAULT_MODEL`) → `.env`/конфиг → встроенный дефолт; пустые/пробельные значения этих переменных, а также неиспользуемых ключей (`POLZA_API_KEY=`, `OPENROUTER_API_KEY=`, `GEMINI_API_KEY=`) и необязательных параметров в `.env` считаются незаданными; `model` принимает alias или provider model ID. Для нативного Google используйте `DECIDE_PROVIDER=google`, `GEMINI_API_KEY` и (опционально) `GEMINI_BASE_URL`; в одном `.env` можно держать ключи нескольких шлюзов: MCP-сервер создаст адаптер для явно выбранного `provider` по его ключу (`POLZA_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`), а без ключа вернёт `provider_not_configured` с именем нужной переменной. Посмотреть активный дефолт, настроенных провайдеров и capability-матрицу можно бесплатно: `node dist/cli/decide.js` (флаги `--provider`, `--model`, `--matrix`, `--json`).
 
 ---
 
@@ -163,7 +163,7 @@ node dist/cli/decide.js --provider google --model gemini-decision-2 --matrix --j
 
 ### 3. Подключение в MCP-клиенте
 
-Пример секции `mcpServers` (путь укажите под вашу машину на Windows):
+Пример секции `mcpServers` для **Windows**:
 
 ```json
 {
@@ -183,6 +183,27 @@ node dist/cli/decide.js --provider google --model gemini-decision-2 --matrix --j
   }
 }
 ```
+
+Пример секции `mcpServers` для **macOS (Apple Silicon / Homebrew)** и **Linux**:
+
+```json
+{
+  "mcpServers": {
+    "decide-mcp": {
+      "command": "/opt/homebrew/bin/node",
+      "args": ["/Users/you/projects/decide-mcp/dist/servers/mcp.js"],
+      "env": {
+        "DECIDE_PROVIDER": "google",
+        "DECIDE_MODEL": "gemini2",
+        "DECIDE_DB_PATH": "/Users/you/projects/decide-mcp/.decide-mcp/runs.sqlite",
+        "DECIDE_ALLOWED_ROOT": "/Users/you"
+      }
+    }
+  }
+}
+```
+
+*На macOS GUI-хосты MCP часто запускают процессы с минимальным `PATH` без Homebrew, поэтому указывайте полный путь к `node` (`/opt/homebrew/bin/node` на Apple Silicon или `/usr/local/bin/node` на Intel). Ключ `GEMINI_API_KEY` можно хранить в `.env` в корне репозитория (`chmod 600 .env`) — MCP-сервер подхватывает `.env` относительно `dist/servers/mcp.js`, не требуя дублировать секрет в JSON. Симлинк-корни (`/tmp -> /private/tmp`, `/var -> /private/var` и пользовательские симлинки) и поиск `ffprobe` в `/opt/homebrew/bin` и `/usr/local/bin` поддерживаются автоматически.*
 
 Для Polza AI или OpenRouter замените `DECIDE_PROVIDER`, ключ (`POLZA_API_KEY` / `OPENROUTER_API_KEY`) и при необходимости `DECIDE_MODEL` (`gemini2`, `jev` и др.; можно `gemini-decision-2`). Если в `.env` задано несколько ключей, в одном MCP-сеансе можно передавать `provider: "google" | "polza" | "openrouter"` и `model` в `decide_run`; `decide_models` покажет дефолт, статусы провайдеров, `capability_matrix` и `capabilities` моделей. Без `provider` действует `DECIDE_PROVIDER`; при несовместимой модели движок не переключает шлюз молча, а возвращает `provider_mismatch` с подсказкой `provider`; неподдерживаемая модальность/resolution/фича даёт `unsupported_capability` с `feature`, `provider`, `model`, `supported_providers`.
 

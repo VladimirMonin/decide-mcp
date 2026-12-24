@@ -8,6 +8,7 @@ import {
   parseConfig,
   type AppConfig,
 } from "../core/config.js";
+import { isDirectEntry } from "../core/paths.js";
 import { getModel, listModels, resolveModelAlias } from "../core/registry.js";
 import {
   PROVIDER_NAMES,
@@ -568,8 +569,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   return results.every((result) => result.ok) ? 0 : 1;
 }
 
-const entry = process.argv[1];
-if (entry && path.resolve(entry) === fileURLToPath(import.meta.url)) {
+if (isDirectEntry(process.argv[1], import.meta.url)) {
   main()
     .then((code) => {
       process.exitCode = code;

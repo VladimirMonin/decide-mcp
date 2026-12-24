@@ -7,14 +7,13 @@
  * (provider model ID `gemini-decision-2`). Платных вызовов нет.
  */
 import { parseArgs } from "node:util";
-import { fileURLToPath } from "node:url";
-import path from "node:path";
 import {
   loadEnvFile,
   parseConfig,
   type AppConfig,
 } from "../core/config.js";
 import { DecisionEngine } from "../core/engine.js";
+import { isDirectEntry } from "../core/paths.js";
 
 const USAGE = `Usage: node dist/cli/decide.js [options]
 
@@ -178,8 +177,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
 }
 
-const entry = process.argv[1];
-if (entry !== undefined && path.resolve(entry) === fileURLToPath(import.meta.url)) {
+if (isDirectEntry(process.argv[1], import.meta.url)) {
   main()
     .then((code) => {
       process.exitCode = code;

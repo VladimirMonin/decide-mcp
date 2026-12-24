@@ -43,11 +43,22 @@ const ENV_FALLBACK_KEYS = [
   "DECIDE_PROVIDER",
   "DECIDE_MODEL",
   "DECIDE_DEFAULT_MODEL",
+  "POLZA_API_KEY",
+  "OPENROUTER_API_KEY",
+  "GEMINI_API_KEY",
+  "POLZA_BASE_URL",
+  "OPENROUTER_BASE_URL",
+  "GEMINI_BASE_URL",
+  "DECIDE_DB_PATH",
+  "DECIDE_ALLOWED_ROOT",
+  "DECIDE_MAX_CONCURRENCY",
+  "DECIDE_TIMEOUT_MS",
 ] as const;
 
 /**
- * Пустые/пробельные значения ENV выбора провайдера/модели означают «не задано»:
- * иначе Zod-валидация падает вместо отката к встроенным дефолтам.
+ * Пустые/пробельные значения опциональных ENV и неиспользуемых ключей
+ * (например, `POLZA_API_KEY=` из шаблона `.env.example`) означают «не задано»:
+ * иначе Zod-валидация падает вместо отката к дефолтам или понятной ошибки ключа.
  */
 function normalizeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const normalized: NodeJS.ProcessEnv = { ...env };

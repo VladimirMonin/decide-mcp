@@ -231,3 +231,40 @@ test("отклоняет несовместимую пару default provider/mo
       error instanceof ConfigError && /не поддерживается/.test(error.message),
   );
 });
+
+test("пустые/пробельные ключи неактивных провайдеров и опциональные ENV из .env не роняют parseConfig", () => {
+  const config = parseConfig({
+    DECIDE_PROVIDER: "google",
+    GEMINI_API_KEY: "gem_test_key",
+    POLZA_API_KEY: "",
+    OPENROUTER_API_KEY: "   ",
+    POLZA_BASE_URL: "",
+    OPENROUTER_BASE_URL: " ",
+    GEMINI_BASE_URL: "",
+    DECIDE_DB_PATH: "",
+    DECIDE_ALLOWED_ROOT: "  ",
+    DECIDE_MAX_CONCURRENCY: "",
+    DECIDE_TIMEOUT_MS: "  ",
+  });
+
+  assert.equal(config.provider.name, "google");
+  assert.deepEqual(Object.keys(config.providers ?? {}), ["google"]);
+  assert.equal(config.dbPath, ".decide-mcp/runs.sqlite");
+  assert.equal(config.allowedRoot, ".");
+  assert.equal(config.maxConcurrency, 4);
+  assert.equal(config.timeoutMs, 30_000);
+
+  // Пустой ключ активного провайдера даёт понятную ошибку с именем переменной.
+  assert.throws(
+    () =>
+      parseConfig({
+        DECIDE_PROVIDER: "google",
+        GEMINI_API_KEY: "   ",
+        POLZA_API_KEY: "",
+      }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.message.includes("GEMINI_API_KEY") &&
+      !error.message.includes("Too small"),
+  );
+});

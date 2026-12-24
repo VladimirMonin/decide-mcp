@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmdirSync,
   rmSync,
   symlinkSync,
@@ -20,7 +21,7 @@ import {
 } from "./sources.js";
 import { RunStore, createRunId } from "./store.js";
 import type { Source } from "./schema.js";
-import type { ContentPart } from "./media.js";
+import { ffprobeCandidates, type ContentPart } from "./media.js";
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const ARTIFACTS_DIR = path.join(PROJECT_ROOT, "artifacts", "gemini-d2-probe");
@@ -1019,4 +1020,58 @@ test("legacy source.urls без kind: validateRemoteUrl/lookupHost ровно о
   } finally {
     cleanup(root);
   }
+});
+
+test("media с symlinked allowedRoot: чистые sourceRef/part.path без ../../private и изоляция outside", async (t) => {
+  const base = makeRoot();
+  const realRoot = path.join(base, "real");
+  const linkRoot = path.join(base, "link");
+  const outside = path.join(base, "outside");
+  mkdirSync(path.join(realRoot, "shots"), { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(path.join(realRoot, "shots", "ui.png"), PNG_BYTES);
+  writeFileSync(path.join(outside, "leak.png"), PNG_BYTES);
+
+  try {
+    try {
+      symlinkSync(realRoot, linkRoot, "junction");
+    } catch {
+      t.skip("symlink/junction недоступен в этой среде");
+      return;
+    }
+
+    const canonicalPng = path.join(realpathSync(realRoot), "shots", "ui.png");
+    const items = await readSource(
+      mediaSource({ path: canonicalPng, kind: "image" }),
+      { allowedRoot: linkRoot },
+    );
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.id, "shots/ui.png");
+    assert.equal(items[0]?.sourceRef, "shots/ui.png");
+    const part = items[0]?.parts[0];
+    assert.equal(part?.type, "image");
+    if (part?.type === "image") {
+      assert.equal(part.path, "shots/ui.png");
+    }
+
+    await assert.rejects(
+      readSource(
+        mediaSource({ path: path.join(outside, "leak.png"), kind: "image" }),
+        { allowedRoot: linkRoot },
+      ),
+      isSourceError("path_outside_root"),
+    );
+  } finally {
+    cleanup(base);
+  }
+});
+
+test("ffprobeCandidates добавляет Homebrew-пути только на macOS (darwin)", () => {
+  assert.deepEqual(ffprobeCandidates("darwin"), [
+    "ffprobe",
+    "/opt/homebrew/bin/ffprobe",
+    "/usr/local/bin/ffprobe",
+  ]);
+  assert.deepEqual(ffprobeCandidates("win32"), ["ffprobe"]);
+  assert.deepEqual(ffprobeCandidates("linux"), ["ffprobe"]);
 });
