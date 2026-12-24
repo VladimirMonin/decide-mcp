@@ -14,3 +14,15 @@ dist/
 
 # Рабочие отчёты субагентов (не продукт)
 artifacts/
+
+# Временные файлы прогонов, QA-артефакты и кэш Python-скриптов
+.tmp/
+qa_artifacts/
+scripts/__pycache__/
+
+# Локальные приватные рубрики и заметки (не коммитить в публичный репозиторий)
+rubrics/hw_*.json
+rubrics/local_*.json
+docs/*Obsidian*.md
+docs/*Обсидиан*.md
+docs/experimental-skills/*.*.md
