@@ -23,6 +23,7 @@ scripts/__pycache__/
 # Локальные приватные рубрики и заметки (не коммитить в публичный репозиторий)
 rubrics/hw_*.json
 rubrics/local_*.json
+docs/local-*.md
 docs/*Obsidian*.md
 docs/*Обсидиан*.md
 docs/experimental-skills/*.*.md
