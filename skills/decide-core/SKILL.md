@@ -1,11 +1,14 @@
 ---
 name: decide-core
-description: "Use when working with decide-core / decide-mcp: decide_run, decide_query, decide_models, rubrics, decision models (gemini2/gemini/jev/luna/ms), multimodal image/audio/video/PDF analysis (Google gemini-decision-2 default; OpenRouter/Polza limits), large code/log/test audits, Pi v3 session JSONL retrospectives, files/glob/jsonl/media sources, or compact filter results. Trigger on decide_run/decide_query/decide_models, decision screening, multimodal media, funnel from_run, Pi v3 JSONL, source files, or provider switching between google, polza, and openrouter."
+description: "Use when working with decide-core / decide-mcp — decide_run, decide_query, decide_models, rubrics, decision models (gemini2/gemini/jev/luna/ms), multimodal image/audio/video/PDF analysis (Google gemini-decision-2 default; OpenRouter/Polza limits), large code/log/test audits, Pi v3 session JSONL retrospectives, communication humanizing QA, correspondence triage, 2-layer visual UI QA funnel, or content/docs QA. Trigger on decide_run/decide_query/decide_models, decision screening, multimodal media, funnel from_run, Pi v3 JSONL, source files, visual UI QA, communication QA, or provider switching between google, polza, and openrouter."
+metadata:
+  version: "1.2.0"
+  updated: "2026-12-24"
 ---
 
 # decide-core / decide-mcp
 
-`decide-core` — локальный MCP-инструмент и движок для массового анализа кода, логов, тестов, агентских сессий и медиа (текст, изображения, аудио, видео, PDF) на decision-моделях. Основной агент передаёт источник и рубрику, а ядро само читает диск, режет батчи, сохраняет вероятности в SQLite и возвращает компактную сводку/топ. Не пересказывай и не заменяй контракт: точные схемы и параметры — в `docs/architecture/contracts.md`, шлюзы и лимиты — в `docs/architecture/providers-and-models.md`, правила рубрик — в `docs/guides/ru/rubrics-and-funnels.md`, рецепты — в `docs/guides/ru/cookbook-use-cases.md` (пути от корня репозитория `decide-core`; в одиночной установке skill опирайся на самодостаточные разделы ниже).
+`decide-core` — локальный MCP-инструмент и движок для массового анализа кода, логов, тестов, текстов/переписки, агентских сессий и медиа (текст, изображения, аудио, видео, PDF) на decision-моделях. Основной агент передаёт источник и рубрику, а ядро само читает диск, режет батчи, сохраняет вероятности в SQLite и возвращает компактную сводку/топ. Не пересказывай и не заменяй контракт: точные схемы и параметры — в `docs/architecture/contracts.md`, шлюзы и лимиты — в `docs/architecture/providers-and-models.md`, правила рубрик — в `docs/guides/ru/rubrics-and-funnels.md`, очеловечивание и контроль переписки — в `docs/guides/ru/communication-quality-and-humanizing.md`, рецепты — в `docs/guides/ru/cookbook-use-cases.md` (пути от корня репозитория `decide-core`; в одиночной установке skill опирайся на самодостаточные разделы и `references/` ниже).
 
 ## Рабочий цикл
 
@@ -24,7 +27,7 @@ description: "Use when working with decide-core / decide-mcp: decide_run, decide
 - **Polza:** у `google/gemini-decision-2` `modalities=[]`, все features `false` (модели нет). Не используй Polza для `gemini2`/медиа; остальные модели Polza текстовые (`supports_media=false`).
 - **OpenRouter:** `provider:"openrouter"`, `model:"gemini2"`, но строго: image только `resolution:"low"` (`detail:"low"`), audio только `wav/x-wav/wave`, PDF — plain `type:"pdf"` без `page_options`/`resolution`/`pages` (адаптер шлёт блок `type:"file"` с data-URI), видео без `resolution`/`fps`/offsets/`content_layers`, URL/YouTube/telephony `false`, `mixed_resolution_per_part=false`. Неподтверждённые поля/модальности отклоняются preflight `unsupported_capability`.
 - **Google-only возможности:** image `low|medium|high|ultra_high`; video `low|medium|high` + `fps`/offsets/`content_layers`; PDF `low|medium|high` + `page_options`; HTTPS-картинка и YouTube-видео по URL; telephony `audio/l16` с `sample_rate`/`channels`. `ultra_high` для video/PDF — `unsupported_capability` (`resolution:video`/`resolution:pdf`) до сети. HTTPS только `https://`, без логина, localhost/private диапазонов; SSRF fail-closed `invalid_url` (не-YouTube URL в `dry_run` тоже делает DNS-lookup).
-- Пресеты рубрик указываются **именем файла внутри `rubrics/`** (`"code_review_and_logs.json"`, `"logs_triage.json"`, `"agent_funnel_stage1.json"`). `decide_models.presets` возвращает строки с префиксом `rubrics/...`, но `loadRubric` ищет файл внутри `rubrics/`, поэтому префикс в аргументе ломает загрузку (`invalid_rubric`).
+- Пресеты рубрик указываются **именем файла внутри `rubrics/`** (`"code_review_and_logs.json"`, `"logs_triage.json"`, `"agent_funnel_stage1.json"`, `"communication_humanize_qa.json"`, `"correspondence_triage_and_tone.json"`). `decide_models.presets` возвращает строки с префиксом `rubrics/...`, но `loadRubric` ищет файл внутри `rubrics/`, поэтому префикс в аргументе ломает загрузку (`invalid_rubric`).
 
 ## Источники без костылей
 
@@ -270,3 +273,32 @@ YouTube-видео URL и HTTPS-картинка URL — только Google: `s
 - Stage 2: `from_run` с `context_window: 2`, `projection: "full"`, `agent_funnel_stage2.json`. В эпизоде цель выделена `=== TARGET ITEM [<id>] (EVALUATE THIS ITEM) ===`, соседи — `--- CONTEXT BEFORE/AFTER [<id>] ---`; оценивай только целевой шаг, ошибка соседа не переносится на цель.
 - Stage 3: классификация первопричин (`agent_funnel_stage3.json`), затем `aggregate` + `inspect` 3–5 примеров и точечные правки силами основного агента.
 - Для медиа-воронок `from_run` не подходит: этап 2 — новый `media`-источник с отобранными путями/окнами (например, image `low` → `ultra_high`, PDF `page_text` → `page_image`, video `low fps=1` → `high fps=2`).
+
+## Очеловечивание переписки и контроль качества ответов
+
+Универсальный двухслойный паттерн для исходящих текстов (код-ревью, деловые письма, ответы в техподдержке, обратная связь по задачам) и триажа входящих обращений. Подробный гайд с 4 примерами «до/после» и чеклистом калибровки — в `docs/guides/ru/communication-quality-and-humanizing.md`.
+
+- **Два слоя для исходящих:** Слой 1 (`$0`, локальный линтер: типографика, стоп-слова, лимит длины и **batch anti-clone** на повторы зачинов, концовок и 4-грамм между соседними адресатами, которые `per_item` модель не видит) → Слой 2 (`decide_run` с пресетом `communication_humanize_qa.json`).
+- **Ловушка «ложной конкретики»:** наивная рубрика считает плотный пересказ всех 8 пунктов ТЗ хорошей конкретикой. Разделяй `specific_and_grounded` (1–2 яркие детали) и ортогональные штрафы `sounds_like_ai_or_checklist` + `bureaucracy_or_overreaction` (канцелярит, корпоративное «мы», непропорциональная эскалация мелочей); порог переписывания — `>= 0.25`.
+- **Триаж входящих:** прогоняй входящие обращения через пресет `correspondence_triage_and_tone.json` (`emotional_heat`, `needs_human_only`, `has_adversarial_or_bot_probe`, `missing_diagnostics`, `message_intent`) до генерации любого черновика или автоответа.
+- **Информационные флаги != блокеры:** в прескринах отделяй случайные технические мелочи от критических дефектов сути, чтобы не провоцировать ложное снижение вердикта и жёсткий тон.
+
+## 2-Layer Visual UI QA Funnel (`decide-core` как радар)
+
+Универсальный протокол для скриншотов интерфейсов (PySide6, `pywebview`, Tauri, Electron, Web): дешёвый скрининг всего окна (`medium`) + прицельные макрокропы `1:1` (`ultra_high`) по сеткам выравнивания и оптическим горячим точкам. Полный протокол, JSON-шаблон `parts`, дизайн рубрики и чеклист — в `references/visual-ui-qa-funnel.md`.
+
+- **Staging только внутри разрешённого корня:** перед `decide_run` скопировать скриншоты и кропы в уникальную папку `<DECIDE_ALLOWED_ROOT>/.tmp/<run_id>/`; всегда удалять её в `finally:` с проверкой существования. `path_outside_root` на внешних путях — штатная защита песочницы, а не повод пропускать `decide-core`.
+- **Калибровка до доверия `PASS`:** рубрику и боксы кропов сначала проверить на заведомо сломанных образцах (100% FAIL) и на чистых эталонах (0 ложных FAIL); не использовать установку «активно старайся завалить» и не запрещать легитимные доменные термины.
+- **Граница роли:** `decide-core` — быстрый дешёвый радар, а не самостоятельный визуальный судья; каждый отмеченный экран проверяется по коду и глазами (`Flash Worker -> Frontier Auditor`).
+
+## 3-уровневая воронка QA документации, статей и инфографики
+
+Для массовой приёмки серий статей, технической документации, гайдов и иллюстраций (`google/gemini2`, ориентир `~$0.01–$0.02` на комплект): **Уровень 1** — аудит планов (`files` `per_item`: покрытие тем, дубли, верность стеку) → **Уровень 2** — пакетный скрининг всех глав за 1 батч (человечность vs AI-slop, сухое 3-е лицо, перегруз списками, структура Markdown, обёртка картинок, PII) → **Уровень 3** — визуальный QA инфографик и скриншотов (`media`, `low → high/ultra_high`: кириллица, стрелки, единство стиля, PII) + прямой осмотр глазами. Готовые рубрики — в `references/content-and-docs-qa-funnel.md`.
+
+## Карта файлов навыка
+
+| Файл | Назначение |
+|---|---|
+| `SKILL.md` | Вход, рабочий цикл, контракты, примеры, пресеты и маршруты к воронкам. |
+| `references/visual-ui-qa-funnel.md` | 2-слойная воронка визуального UI QA: staging в `<DECIDE_ALLOWED_ROOT>/.tmp/<run_id>/`, `Full (medium)` + `1:1 Macro (ultra_high)`, калибровка рубрики и JSON-шаблон mixed `parts`. |
+| `references/content-and-docs-qa-funnel.md` | 3-уровневая воронка QA документации, статей и серий иллюстраций: планы → тексты (человечность, стиль, структура, PII) → визуальный QA инфографик и скриншотов. |
